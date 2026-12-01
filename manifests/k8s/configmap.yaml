@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-auth-proxy-config
+  namespace: mcp-auth-proxy
+  labels:
+    app.kubernetes.io/name: mcp-auth-proxy
+data:
+  # TODO: fill in — OIDC discovery base URL (no trailing slash).
+  # Examples:
+  #   Keycloak:    https://keycloak.example.com/realms/myrealm
+  #   Entra ID:    https://login.microsoftonline.com/{tenant}/v2.0
+  #   Auth0:       https://your-tenant.auth0.com
+  OIDC_ISSUER_URL: ""
+
+  # TODO: fill in — client ID registered with the IdP.
+  OIDC_CLIENT_ID: ""
+
+  # TODO: fill in — public URL this proxy is reachable at by MCP clients.
+  # Must match the hostname in your Ingress TLS cert.
+  PROXY_BASE_URL: ""
+
+  # TODO: fill in — upstream MCP URL. Path is mandatory and is used
+  # verbatim as both the proxy's public mount AND the path forwarded
+  # upstream. Example: http://mcp-server:8000/mcp (proxy exposes /mcp,
+  # upstream serves /mcp), or http://mcp-server:8000/api/v1/mcp.
+  # Query, fragment, userinfo, and origin-only URLs are rejected at
+  # startup.
+  UPSTREAM_MCP_URL: ""
+
+  # Redis replay store.
+  # Single-use codes and refresh-token reuse detection (OAuth 2.1 §6.1).
+  # Override REDIS_KEY_PREFIX when sharing a Redis instance across deployments.
+  REDIS_URL: "redis://redis:6379/0"
+  REDIS_REQUIRED: "true"
+  REDIS_KEY_PREFIX: "mcp-auth-proxy:"
+
+  LISTEN_ADDR: ":8080"
+  # Bind metrics + /readyz on all interfaces inside the pod so an
+  # in-cluster Prometheus scraper on a different pod IP can poll the
+  # `/metrics` endpoint (prometheus.io/scrape annotation on the pod
+  # already advertises it). /readyz is unauthenticated on this port;
+  # gate access with a NetworkPolicy that allows only the scraper's
+  # namespace/pod selector. The code default is loopback
+  # (127.0.0.1:9090) for bare-metal / hostNetwork; this override is
+  # correct for standard in-cluster deployment.
+  METRICS_ADDR: ":9090"
+  LOG_LEVEL: "info"
+  PKCE_REQUIRED: "true"
+  # CIMD_ENABLED: "false"   # refuse https URL client_ids (Client ID Metadata Documents), no fetch
+  # CIMD_ALLOWED_HOSTS: "*.example.com"   # hosts a URL client_id may name; a glob does not match the apex
+  RATE_LIMIT_ENABLED: "true"
+  # Graceful shutdown — must be STRICTLY LESS than
+  # terminationGracePeriodSeconds in the Deployment (we add ~5s inFlight
+  # grace + Redis-close envelope on top).
+  SHUTDOWN_TIMEOUT: "120s"
+  GROUPS_CLAIM: "groups"
+  # ALLOWED_GROUPS: "admin,mcp-users"   # uncomment to restrict access
+  # REVOKE_BEFORE: ""                    # RFC3339 bulk-revocation cutoff
+  COMPAT_ALLOW_STATELESS: "false"
+
+  # Consent page on /authorize is ON by default at the code level
+  # (RENDER_CONSENT_PAGE defaults to true). Uncomment the line below
+  # ONLY if you must fall back to the legacy silent-redirect path —
+  # acceptable only when every caller is non-interactive and
+  # known-trusted (CI rigs, fully-headless agents). Browser-driven
+  # MCP clients render the consent form correctly.
+  # RENDER_CONSENT_PAGE: "false"
+
+  # Strict-posture gate. Default (true) fails startup if any
+  # compatibility flag weakens a security control (PKCE_REQUIRED=false,
+  # COMPAT_ALLOW_STATELESS=true, REDIS_REQUIRED=false,
+  # RATE_LIMIT_ENABLED=false, REDIS_URL empty,
+  # OIDC_ALLOW_INSECURE_HTTP=true, a weak TOKEN_SIGNING_SECRET,
+  # legacy TRUST_PROXY_HEADERS=true without TRUSTED_PROXY_CIDRS). Set
+  # to "false" only for dev / single-replica work that needs one of
+  # the relaxation toggles.
+  PROD_MODE: "true"
+
+  # CIDRs of peers whose forwarding header (default X-Forwarded-For)
+  # is walked right-to-left for rate-limit keying. The first hop NOT
+  # in the trusted set is the bucket key; everything left of it is
+  # ignored. Other peers fall back to RemoteAddr. Preferred over the
+  # legacy TRUST_PROXY_HEADERS bool. Uncomment when the proxy sits
+  # behind a known L4/L7 frontend:
+  # TRUSTED_PROXY_CIDRS: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+  #
+  # Pin which forwarding header carries the hop list. Allowlist:
+  # X-Forwarded-For (default), X-Real-IP, True-Client-IP. Pin
+  # X-Real-IP / True-Client-IP only when the trusted ingress is
+  # known to OVERWRITE (not append) that header.
+  # TRUSTED_PROXY_HEADER: "X-Forwarded-For"
+
+  # Per-subject in-flight cap on the authenticated MCP route. Excess
+  # requests get 503 temporarily_unavailable + Retry-After: 1. "0"
+  # disables the limit.
+  MCP_PER_SUBJECT_CONCURRENCY: "16"
+
+  # Max bytes buffered per authenticated request for JSON-RPC method
+  # extraction into access logs. "0" disables buffering entirely (no
+  # rpc_method / rpc_tool / rpc_id fields).
+  MCP_LOG_BODY_MAX: "65536"
+
+  # Per-tool Prometheus counters. Disabled by default — the `tool`
+  # label increases series cardinality and reveals which workflows
+  # tenants invoke. Enable when the operator wants per-tool RED
+  # dashboards / volume audits.
+  # MCP_TOOL_METRICS: "true"
+  # Cap distinct tool labels (default 256). Over-cap names route to
+  # the `_overflow` bucket. Set to "0" only when the upstream
+  # enforces a tool allowlist.
+  # MCP_TOOL_METRICS_MAX_CARDINALITY: "256"
+
+  # Optional human-readable display name advertised under resource_name
+  # in the RFC 9728 PRM. Used by MCP clients for consent / UI display.
+  # MCP_RESOURCE_NAME: "ACME MCP"
+
+  # When set, sent verbatim as the Authorization header on every
+  # request to the upstream MCP backend (full value incl. scheme,
+  # e.g. "Bearer s3cr3t"). TREAT AS A SECRET — mount from a Secret,
+  # not from this ConfigMap. Listed here for visibility only.
+  # UPSTREAM_AUTHORIZATION_HEADER: ""  # use envFrom: secretRef instead
+
+  # Forward the signed-in user's IdP access token to the upstream as
+  # Authorization: Bearer. Mutually exclusive with
+  # UPSTREAM_AUTHORIZATION_HEADER. Needs REDIS_URL under PROD_MODE;
+  # without it (PROD_MODE=false and REDIS_REQUIRED=false) the replay
+  # store is in memory, single instance only.
+  # UPSTREAM_FORWARD_IDP_TOKEN: "true"
+  # Space-separated scopes added to "openid email profile" at the IdP.
+  # In forwarding mode, set the upstream's scope here.
+  # OIDC_EXTRA_SCOPES: "api://<upstream-app>/<scope> offline_access"
+
+  # Comma-separated custom-scheme redirect URIs /register accepts for
+  # native clients: exact URIs (no commas) or <scheme>://* (any URI of that
+  # scheme passing the shape checks in docs/configuration.md). /authorize
+  # enforces PKCE S256 for custom schemes; /authorize and /token re-check it.
+  # Set only after every replica runs this release.
+  # REDIRECT_URIS_EXTRA: "warp://*"
+
+  # Comma-separated http(s) redirect URIs /register accepts; once set, every
+  # other https or loopback URI is refused (custom schemes stay under
+  # REDIRECT_URIS_EXTRA). Exact match, scheme case-insensitive; loopback
+  # entries match any port and are written without one. /authorize and
+  # /token re-check it. Set only after every replica runs this release.
+  # REDIRECT_URIS_ALLOWLIST: "https://agents.example.com/oauth/callback"
+
+  # Access-log path filter (public listener only). Go RE2 regexp matched
+  # against r.URL.Path; matches are dropped from the access log. Handler
+  # response, Prometheus counters, and panic recovery are unaffected.
+  # Invalid pattern fails startup. /readyz and /metrics live on
+  # METRICS_ADDR and do not reach this middleware. ALWAYS anchor with
+  # ^…$ — unanchored "healthz" also matches /mcp/healthz-tool, and
+  # ".*" silences the entire access log. Uncomment to silence
+  # liveness-probe noise on /healthz.
+  # ACCESS_LOG_SKIP_RE: "^/healthz$"

@@ -1,0 +1,37 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+      - id: check-merge-conflict
+      - id: check-added-large-files
+
+  - repo: https://github.com/tekwizely/pre-commit-golang
+    rev: v1.0.0-rc.4
+    hooks:
+      - id: go-fmt
+      - id: go-vet-mod
+      - id: go-mod-tidy
+
+  - repo: https://github.com/golangci/golangci-lint
+    rev: v2.15.0
+    hooks:
+      # -full: the plain hook lints only lines changed since HEAD, so a
+      # dependency bump that deprecates an API we call passes locally
+      # and fails in CI.
+      - id: golangci-lint-full
+
+  - repo: local
+    hooks:
+      # Security: surface known stdlib/dependency CVEs before they land
+      # in a commit instead of failing later in CI's govulncheck job.
+      # Requires: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - id: govulncheck
+        name: govulncheck
+        entry: govulncheck ./...
+        language: system
+        types: [go]
+        pass_filenames: false

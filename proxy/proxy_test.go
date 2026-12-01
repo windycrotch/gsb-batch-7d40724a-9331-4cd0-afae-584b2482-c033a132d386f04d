@@ -1,0 +1,908 @@
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/babs/mcp-auth-proxy/middleware"
+	"go.uber.org/zap"
+)
+
+// roundTripFunc adapts a plain function to http.RoundTripper for unit tests.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestProxy_ForwardsRequest(t *testing.T) {
+	var gotSub, gotEmail, gotAuth string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSub = r.Header.Get("X-User-Sub")
+		gotEmail = r.Header.Get("X-User-Email")
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	// Simulate auth middleware having set context values.
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer some-token")
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "user-123")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "user@example.com")
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if gotSub != "user-123" {
+		t.Fatalf("expected X-User-Sub=user-123, got %q", gotSub)
+	}
+	if gotEmail != "user@example.com" {
+		t.Fatalf("expected X-User-Email=user@example.com, got %q", gotEmail)
+	}
+	if gotAuth != "" {
+		t.Fatalf("expected Authorization header to be stripped, got %q", gotAuth)
+	}
+}
+
+func TestProxy_SSEStreaming(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("upstream ResponseWriter does not implement http.Flusher")
+		}
+
+		for i := range 3 {
+			fmt.Fprintf(w, "data: event-%d\n\n", i)
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/sse", nil)
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "sse-user")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "sse@example.com")
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	resp := rr.Result()
+	defer resp.Body.Close()
+
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("expected Content-Type text/event-stream, got %q", ct)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+
+	for i := range 3 {
+		expected := fmt.Sprintf("data: event-%d", i)
+		if !strings.Contains(string(body), expected) {
+			t.Fatalf("body missing %q; got:\n%s", expected, body)
+		}
+	}
+}
+
+func TestProxy_ForwardsGroups(t *testing.T) {
+	var gotGroups string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotGroups = r.Header.Get("X-User-Groups")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "user-1")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "u@example.com")
+	ctx = context.WithValue(ctx, middleware.ContextGroups, []string{"admin", "dev"})
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if gotGroups != "admin,dev" {
+		t.Fatalf("expected X-User-Groups=admin,dev, got %q", gotGroups)
+	}
+}
+
+func TestProxy_NoGroupsHeader(t *testing.T) {
+	var gotGroups string
+	var hasHeader bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotGroups = r.Header.Get("X-User-Groups")
+		_, hasHeader = r.Header["X-User-Groups"]
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "user-1")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "u@example.com")
+	// No groups in context
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if hasHeader {
+		t.Fatalf("expected no X-User-Groups header, got %q", gotGroups)
+	}
+}
+
+func TestProxy_StripsSpoofedIdentityHeaders(t *testing.T) {
+	var gotSub, gotEmail, gotGroups string
+	var hasGroups bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSub = r.Header.Get("X-User-Sub")
+		gotEmail = r.Header.Get("X-User-Email")
+		gotGroups = r.Header.Get("X-User-Groups")
+		_, hasGroups = r.Header["X-User-Groups"]
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	ctx := context.WithValue(context.Background(), middleware.ContextSubject, "real-sub")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "real@example.com")
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/mcp", nil)
+	req.Header.Set("X-User-Sub", "spoofed-sub")
+	req.Header.Set("X-User-Email", "spoofed@example.com")
+	req.Header.Set("X-User-Groups", "admin,root")
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if gotSub != "real-sub" {
+		t.Fatalf("expected X-User-Sub=real-sub, got %q", gotSub)
+	}
+	if gotEmail != "real@example.com" {
+		t.Fatalf("expected X-User-Email=real@example.com, got %q", gotEmail)
+	}
+	if hasGroups {
+		t.Fatalf("expected spoofed X-User-Groups to be removed, got %q", gotGroups)
+	}
+}
+
+func TestProxy_Follows307Redirect(t *testing.T) {
+	// Simulate a Python backend that redirects /mcp → /mcp/ with 307
+	var finalPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" {
+			w.Header().Set("Location", "/mcp/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		finalPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"method":"tools/list"}`))
+	req.Header.Set("Content-Type", "application/json")
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "user-1")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "u@example.com")
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	// Should follow the 307 and reach /mcp/
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 after following 307, got %d", rr.Code)
+	}
+	if finalPath != "/mcp/" {
+		t.Errorf("expected final path /mcp/, got %q", finalPath)
+	}
+}
+
+// TestDirector_StripsForwardingHeaders verifies H2: the Director removes all
+// inbound forwarding/IP headers and arbitrary X-User-* headers before they
+// reach the upstream, while still injecting the proxy-owned identity headers.
+func TestDirector_StripsForwardingHeaders(t *testing.T) {
+	var gotHeader http.Header
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("Proxy-Authorization", "Basic abc123")
+	req.Header.Set("X-Real-IP", "5.6.7.8")
+	req.Header.Set("Forwarded", "for=1.2.3.4")
+	req.Header.Set("True-Client-IP", "9.10.11.12")
+	req.Header.Set("X-User-Admin", "true") // non-standard X-User-* must be stripped
+
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "real-sub")
+	ctx = context.WithValue(ctx, middleware.ContextEmail, "real@example.com")
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+
+	// Every one of these must be absent at the upstream.
+	for _, h := range []string{
+		"X-Forwarded-For", "Cookie", "Proxy-Authorization",
+		"X-Real-IP", "Forwarded", "True-Client-IP", "X-User-Admin",
+	} {
+		if v := gotHeader.Get(h); v != "" {
+			t.Errorf("header %q must be stripped, but upstream received %q", h, v)
+		}
+	}
+
+	// Proxy-owned identity headers must still arrive correctly.
+	if got := gotHeader.Get("X-User-Sub"); got != "real-sub" {
+		t.Errorf("X-User-Sub: want %q, got %q", "real-sub", got)
+	}
+	if got := gotHeader.Get("X-User-Email"); got != "real@example.com" {
+		t.Errorf("X-User-Email: want %q, got %q", "real@example.com", got)
+	}
+}
+
+// TestSameHost verifies M8: the redirect-follow transport treats
+// host vs host:default-port as the same origin under the request's
+// scheme, and applies case-folding so an upper-cased host matches
+// too. Anything with a different hostname or explicit non-default
+// port returns false.
+func TestSameHost(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want bool
+	}{
+		{"https://example.com/x", "https://example.com:443/x", true},
+		{"http://example.com/x", "http://example.com:80/x", true},
+		{"https://Example.COM/x", "https://example.com/x", true},
+		{"https://example.com/x", "https://example.com:8443/x", false},
+		{"https://example.com/x", "https://other.example.com/x", false},
+		{"http://example.com:80/x", "https://example.com:443/x", false}, // default ports differ by scheme; scheme mismatch is also caught by the separate H1 check
+	}
+	for _, tc := range tests {
+		t.Run(tc.a+" vs "+tc.b, func(t *testing.T) {
+			a, err := url.Parse(tc.a)
+			if err != nil {
+				t.Fatalf("parse a: %v", err)
+			}
+			b, err := url.Parse(tc.b)
+			if err != nil {
+				t.Fatalf("parse b: %v", err)
+			}
+			if got := sameHost(a, b); got != tc.want {
+				t.Errorf("sameHost(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRedirectFollow_SameHostPortNormalization verifies M8 in situ: a
+// 307 whose Location carries the explicit default port is recognized
+// as same-host and followed, where the previous raw-string compare
+// treated "host" and "host:443" as different hosts.
+func TestRedirectFollow_SameHostPortNormalization(t *testing.T) {
+	calls := 0
+	mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		switch calls {
+		case 1:
+			// First hit — redirect to the same host with explicit :443.
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": []string{"https://backend.example.com:443/next"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		}
+	})
+
+	transport := &redirectFollowingTransport{base: mock}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://backend.example.com/original", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after following same-host :443 redirect, got %d", resp.StatusCode)
+	}
+	if calls != 2 {
+		t.Errorf("expected 2 upstream calls (follow), got %d", calls)
+	}
+}
+
+// TestRedirectFollow_FirstHopStreamsBody verifies H10: on the first
+// hop the transport passes the request body straight to the base
+// round-tripper without a prior io.ReadAll. The test uses an io.Pipe
+// so the client side cannot complete writing until the base starts
+// reading — a buffering implementation would deadlock because the
+// pipe reader would never be drained.
+func TestRedirectFollow_FirstHopStreamsBody(t *testing.T) {
+	pr, pw := io.Pipe()
+	readStarted := make(chan struct{})
+	writeDone := make(chan struct{})
+
+	mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		// Read one byte to prove the base transport is active BEFORE
+		// the writer is unblocked. With a pre-buffering implementation
+		// we would never reach this point (body read via ReadAll would
+		// block waiting for the pipe writer, which is waiting on us).
+		buf := make([]byte, 1)
+		if _, err := io.ReadFull(req.Body, buf); err != nil {
+			return nil, err
+		}
+		close(readStarted)
+		// Drain the rest.
+		rest, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(string(buf) + string(rest))),
+		}, nil
+	})
+
+	go func() {
+		defer close(writeDone)
+		if _, err := pw.Write([]byte("a")); err != nil {
+			t.Errorf("pipe write 1: %v", err)
+			return
+		}
+		select {
+		case <-readStarted:
+		case <-time.After(2 * time.Second):
+			t.Errorf("base transport did not start reading before writer stalled — proxy is pre-buffering")
+			_ = pw.CloseWithError(fmt.Errorf("streaming deadline"))
+			return
+		}
+		if _, err := pw.Write([]byte("bcde")); err != nil {
+			t.Errorf("pipe write 2: %v", err)
+			return
+		}
+		_ = pw.Close()
+	}()
+
+	transport := &redirectFollowingTransport{base: mock}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://backend.example.com/mcp", pr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read resp body: %v", err)
+	}
+	if string(body) != "abcde" {
+		t.Errorf("body: want %q, got %q", "abcde", body)
+	}
+
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipe writer did not complete")
+	}
+}
+
+// TestRedirectFollow_BufferedForReplayOnRedirect verifies the other
+// half of H10: once a 307/308 comes back, the body is materialized
+// (from the tee'd buffer) and replayed to the next hop. The body is
+// only buffered when we actually need to replay.
+func TestRedirectFollow_BufferedForReplayOnRedirect(t *testing.T) {
+	var hops []string
+
+	mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		hops = append(hops, string(body))
+		if req.URL.Path == "/mcp" {
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": []string{"/mcp/"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("done:" + string(body))),
+		}, nil
+	})
+
+	transport := &redirectFollowingTransport{base: mock}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://backend.example.com/mcp", strings.NewReader(`{"m":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read resp body: %v", err)
+	}
+	want := `done:{"m":"tools/list"}`
+	if string(body) != want {
+		t.Errorf("final body: want %q, got %q", want, body)
+	}
+	if len(hops) != 2 || hops[0] != `{"m":"tools/list"}` || hops[1] != `{"m":"tools/list"}` {
+		t.Errorf("expected same body on both hops, got %v", hops)
+	}
+}
+
+// TestRedirectFollow_ExhaustionReturns502 verifies L9: when the redirect
+// hop budget is exhausted, the transport synthesizes a 502 Bad Gateway
+// with a generic JSON body instead of echoing the last 307/308 verbatim.
+// Echoing the redirect would push a Location: pointing into a known-bad
+// loop to the MCP client.
+func TestRedirectFollow_ExhaustionReturns502(t *testing.T) {
+	calls := 0
+	// Mock transport: every hop returns a 307 to a sibling path, bouncing
+	// forever. The transport should abort after maxRedirects and synthesize
+	// a 502.
+	mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		next := fmt.Sprintf("/loop-%d", calls)
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": []string{next}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+
+	transport := &redirectFollowingTransport{base: mock}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://backend.example.com/start", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: unexpected error: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if !strings.Contains(string(body), `"error":"bad_gateway"`) {
+		t.Errorf("body missing bad_gateway error: %q", body)
+	}
+	if !strings.Contains(string(body), "too many upstream redirects") {
+		t.Errorf("body missing description: %q", body)
+	}
+	// Location header from the upstream's last 307 must not leak.
+	if loc := resp.Header.Get("Location"); loc != "" {
+		t.Errorf("Location header should not leak to client, got %q", loc)
+	}
+}
+
+// TestRedirectFollow_SchemeDowngradeRefused verifies H1: a 307/308 whose
+// Location downgrades the scheme (https → http) is returned verbatim to the
+// caller instead of being followed, preventing identity headers from leaking
+// over cleartext.
+func TestRedirectFollow_SchemeDowngradeRefused(t *testing.T) {
+	calls := 0
+	// Mock transport: always returns a 307 whose Location downgrades to http.
+	mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": []string{"http://" + req.URL.Host + "/new"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+
+	transport := &redirectFollowingTransport{base: mock}
+
+	// Request scheme is https; redirect Location is http (downgrade).
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://backend.example.com/original", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: unexpected error: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 307 returned verbatim, got %d", resp.StatusCode)
+	}
+	// Transport must NOT have followed the redirect — exactly one upstream call.
+	if calls != 1 {
+		t.Errorf("expected 1 upstream call (redirect not followed), got %d", calls)
+	}
+}
+
+// TestProxy_UpstreamAuthorization_Injected verifies that when the
+// operator configures UPSTREAM_AUTHORIZATION, the proxy sends the
+// full header value verbatim to the backend on every request, and
+// overrides (not appends to) the MCP client's own Authorization
+// header which is always stripped by the Director first.
+func TestProxy_UpstreamAuthorization_Injected(t *testing.T) {
+	var gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{
+		UpstreamAuthorization: "Bearer upstream-secret-xyz",
+	})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	ctx := context.WithValue(context.Background(), middleware.ContextSubject, "u")
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/mcp", nil)
+	// The MCP client's own Authorization must not leak through — it's
+	// stripped before the upstream-auth injection.
+	req.Header.Set("Authorization", "Bearer client-internal-token")
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rr.Code)
+	}
+	if gotAuth != "Bearer upstream-secret-xyz" {
+		t.Errorf("upstream Authorization: want %q, got %q", "Bearer upstream-secret-xyz", gotAuth)
+	}
+}
+
+// TestProxy_UpstreamAuthorization_EmptyStripsAuth verifies default
+// behavior: when UPSTREAM_AUTHORIZATION is unset, the Authorization
+// header is stripped and the upstream sees no Authorization.
+func TestProxy_UpstreamAuthorization_EmptyStripsAuth(t *testing.T) {
+	var authPresent bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, authPresent = r.Header["Authorization"]
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	ctx := context.WithValue(context.Background(), middleware.ContextSubject, "u")
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer client-token")
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if authPresent {
+		t.Error("upstream received Authorization header; expected it stripped")
+	}
+}
+
+// TestProxy_ClientBearerStrippedOnEveryHop pins R2-L3: the
+// MCP-client bearer credential must be removed on the first hop AND
+// every redirect hop, regardless of whether UPSTREAM_AUTHORIZATION
+// is set. The strip lives in sanitizeRequestHeaders so a future
+// change that adds per-request Authorization in the Director
+// (e.g. on-behalf-of token) cannot leak the credential across the
+// redirect by forgetting to mirror the strip on the cloned request.
+func TestProxy_ClientBearerStrippedOnEveryHop(t *testing.T) {
+	var gotAuth []string
+	var hops atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		n := hops.Add(1)
+		if n == 1 {
+			w.Header().Set("Location", r.URL.Path+"/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{}) // no UpstreamAuthorization
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+	ctx := context.WithValue(context.Background(), middleware.ContextSubject, "u")
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-token-MUST-NOT-LEAK")
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("want 200 after redirect follow, got %d", rr.Code)
+	}
+	if len(gotAuth) != 2 {
+		t.Fatalf("expected 2 upstream hops, got %d", len(gotAuth))
+	}
+	for i, a := range gotAuth {
+		if a != "" {
+			t.Errorf("hop %d leaked client Authorization: %q", i, a)
+		}
+	}
+}
+
+// TestProxy_UpstreamAuthorization_SurvivesRedirect verifies the
+// operator-configured Authorization is still present on the second
+// hop after a 307 redirect. Backends that emit 307 /mcp → /mcp/
+// should still see the upstream credential on the followed request.
+func TestProxy_UpstreamAuthorization_SurvivesRedirect(t *testing.T) {
+	var gotAuth []string
+	var hops atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		n := hops.Add(1)
+		if n == 1 {
+			w.Header().Set("Location", r.URL.Path+"/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{
+		UpstreamAuthorization: "Bearer upstream-token",
+	})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	ctx := context.WithValue(context.Background(), middleware.ContextSubject, "u")
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("want 200 after redirect follow, got %d", rr.Code)
+	}
+	if len(gotAuth) != 2 {
+		t.Fatalf("expected 2 upstream hops, got %d", len(gotAuth))
+	}
+	for i, a := range gotAuth {
+		if a != "Bearer upstream-token" {
+			t.Errorf("hop %d Authorization: want %q, got %q", i, "Bearer upstream-token", a)
+		}
+	}
+}
+
+// TestProxy_ForwardsPathVerbatim verifies the proxy does not mangle
+// the URL path on its way to the upstream. Client path == upstream
+// path, regardless of whether UPSTREAM_MCP_URL carries a path
+// component (the router, not the proxy, is responsible for restricting
+// which paths even reach this handler).
+func TestProxy_ForwardsPathVerbatim(t *testing.T) {
+	cases := []struct {
+		name         string
+		upstreamPath string // appended to the test-server URL
+		inPath       string
+	}{
+		{"origin_only_root_mcp", "", "/mcp"},
+		{"origin_only_sub", "", "/mcp/tools/list"},
+		{"origin_only_custom", "", "/anything/at/all"},
+		{"with_path_root", "/api/v1/mcp", "/api/v1/mcp"},
+		{"with_path_sub", "/api/v1/mcp", "/api/v1/mcp/tools/list"},
+		{"with_path_trailing_slash", "/api/v1/mcp", "/api/v1/mcp/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer upstream.Close()
+
+			handler, err := Handler(upstream.URL+tc.upstreamPath, zap.NewNop(), Config{})
+			if err != nil {
+				t.Fatalf("Handler: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, tc.inPath, nil)
+			ctx := context.WithValue(req.Context(), middleware.ContextSubject, "u")
+			req = req.WithContext(ctx)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if gotPath != tc.inPath {
+				t.Errorf("upstream path = %q, want %q (verbatim)", gotPath, tc.inPath)
+			}
+		})
+	}
+}
+
+// TestProxy_UpstreamHeaderTimeout_FailsFast verifies the wedged-
+// upstream defense: when the backend stops responding mid-handshake
+// (no headers in time), the proxy must surface 502 Bad Gateway
+// rather than hold the goroutine until the client gives up. The
+// 30s production timeout is replaced via Config override to keep
+// the test under a second.
+func TestProxy_UpstreamHeaderTimeout_FailsFast(t *testing.T) {
+	// Upstream that accepts the connection but never writes headers.
+	hung := make(chan struct{})
+	defer close(hung)
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hung:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	handler, err := Handler(upstream.URL, zap.NewNop(), Config{
+		ResponseHeaderTimeoutOverride: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	ctx := context.WithValue(req.Context(), middleware.ContextSubject, "u")
+	req = req.WithContext(ctx)
+	rr := httptest.NewRecorder()
+
+	start := time.Now()
+	handler.ServeHTTP(rr, req)
+	elapsed := time.Since(start)
+
+	if rr.Code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502 (wedged upstream → ErrorHandler)", rr.Code)
+	}
+	// 100ms timeout + transport bookkeeping; allow generous headroom
+	// but cap so a regression that loses the timeout (and lets the
+	// request hang for the full 30s default) shows up as a failure.
+	if elapsed > 5*time.Second {
+		t.Errorf("ServeHTTP took %s — timeout did not fire", elapsed)
+	}
+}
+
+// TestProxy_ForwardsUpstreamErrorStatus pins the proxy's pass-through
+// contract for upstream-emitted error responses. A clean upstream 5xx
+// (or 4xx) MUST reach the client unchanged — only transport-level
+// failures should be rewritten to 502 by the ErrorHandler. Without
+// this regression guard, a future change to the error handler could
+// silently squash genuine upstream signals.
+func TestProxy_ForwardsUpstreamErrorStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"500", http.StatusInternalServerError, `{"error":"internal","detail":"db unreachable"}`},
+		{"502", http.StatusBadGateway, `upstream gateway`},
+		{"503", http.StatusServiceUnavailable, `{"error":"overloaded"}`},
+		{"504", http.StatusGatewayTimeout, `timeout`},
+		{"400", http.StatusBadRequest, `{"error":"bad params"}`},
+		{"429", http.StatusTooManyRequests, `slow down`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer upstream.Close()
+
+			handler, err := Handler(upstream.URL, zap.NewNop(), Config{})
+			if err != nil {
+				t.Fatalf("Handler: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+			ctx := context.WithValue(req.Context(), middleware.ContextSubject, "u")
+			req = req.WithContext(ctx)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			if rr.Code != tc.status {
+				t.Errorf("status = %d, want %d (upstream code must pass through verbatim)", rr.Code, tc.status)
+			}
+			if got := rr.Body.String(); got != tc.body {
+				t.Errorf("body = %q, want %q (upstream body must pass through verbatim)", got, tc.body)
+			}
+		})
+	}
+}
