@@ -1,0 +1,52 @@
+{
+    "core" : {
+        "container": {
+            "job":{
+                "id": 1,
+                "sleepInterval":100
+            }
+        }
+    },
+    "job":{
+        "content":[
+            {
+                "reader":{
+                    "name": "oraclereader",
+                    "parameter": {
+                        "connection":  {
+                            "url": "connectString=\"127.0.0.1:1521/xe\" heterogeneousPool=false standaloneConnection=true perSessionTimezone=1 timezone=\"Asia/Shanghai\"",
+                            "table": {
+                                "schema":"TEST",
+                                "name":"SRC"
+                            }
+                        },
+                        "username": "system",
+                        "password": "oracle",
+                        "column": ["*"],
+                        "where": ""
+                    }
+                },
+                "writer":{
+                    "name": "oraclewriter",
+                    "parameter": {
+                        "connection":  {
+                            "url": "connectString=\"127.0.0.1:1521/xe\" heterogeneousPool=false standaloneConnection=true perSessionTimezone=1 timezone=\"Asia/Shanghai\"",
+                            "table": {
+                                "schema":"TEST",
+                                "name":"DEST"
+                            }
+                        },
+                        "username": "system",
+                        "password": "oracle",
+                        "writeMode": "insert",
+                        "column": ["*"],
+                        "preSql": [],
+                        "batchTimeout": "1s",
+                        "batchSize":1000
+                    }
+                },
+               "transformer":[]
+            }
+        ]
+    }
+}

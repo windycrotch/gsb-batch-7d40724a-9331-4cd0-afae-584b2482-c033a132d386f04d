@@ -1,0 +1,6 @@
+{
+    "name" : "csvreader",
+    "developer":"Breeze0806",
+    "opener":"csv",
+    "description":"CsvReader leverages the os and encoding/csv standard libraries to read files"
+}

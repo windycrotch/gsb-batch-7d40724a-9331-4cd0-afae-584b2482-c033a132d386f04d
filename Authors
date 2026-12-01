@@ -1,0 +1,15 @@
+The go-etl Authors
+-------------------
+
+go-etl ("go-etl") was originally written by Breeze0806.
+
+The following organizations and people have contributed at least 0.5% of the
+current code of go-etl.
+(Please keep both lists sorted alphabetically.)
+
+Breeze0806
+RogueCultivators
+
+This list can be obtained at any time with the following script:
+
+sh authors.sh

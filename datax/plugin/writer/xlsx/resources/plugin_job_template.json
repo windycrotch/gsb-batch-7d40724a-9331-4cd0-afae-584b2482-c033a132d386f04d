@@ -1,0 +1,20 @@
+{
+    "name": "xlsxwriter",
+    "parameter": {
+        "column" :[
+            {
+                "index":"A",
+                "type":"time",
+                "format":"yyyy-MM-dd"
+            }
+        ],
+        "xlsxs":[
+            {
+                "path":"Book1.xlsx",
+                "sheets":["Sheet1"]
+            }
+        ],
+        "batchTimeout": "1s",
+        "batchSize":1000
+    }
+}
