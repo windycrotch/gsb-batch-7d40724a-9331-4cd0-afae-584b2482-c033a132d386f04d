@@ -1,0 +1,322 @@
+name: Release please
+
+on:
+  push:
+    branches:
+      - main
+      - release/v[0-9]* # Something like release/v1, release/v1.0 release/v1.0.0
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  packages: write
+  id-token: write
+
+env:
+  IMAGE_NAME: manifold
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    outputs:
+      # release_created / tag_name は本体（パス "."）のリリース。guardrails だけが
+      # リリースされたときに本体のジョブがリリース扱いで動かないよう、どれかがリリース
+      # されたら true になる releases_created ではなく、本体だけを見る release_created を使う。
+      release_created: ${{ steps.release.outputs.release_created }}
+      all: ${{ toJSON(steps.release.outputs) }}
+      paths_released: ${{ steps.release.outputs.paths_released }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      # manifold-guardrail（guardrails/ の別モジュール。本体とは独立したバージョン）のリリース。
+      guardrails_release_created: ${{ steps.release.outputs['guardrails--release_created'] }}
+      guardrails_tag_name: ${{ steps.release.outputs['guardrails--tag_name'] }}
+      guardrails_version: ${{ steps.release.outputs['guardrails--version'] }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: generate-token
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_PEM }}
+          owner: ${{ github.repository_owner }}
+      - name: Run release-please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+          config-file: release-please/config.json
+          manifest-file: release-please/manifest.json
+          target-branch: ${{ github.ref_name }}
+  set-tag-name:
+    needs: release-please
+    runs-on: ubuntu-slim
+    outputs:
+      tag: ${{ steps.output_tag.outputs.tag }}
+    env:
+      IS_RELEASED: ${{ needs.release-please.outputs.release_created }}
+    steps:
+      - name: tag name to release tag name
+        if: env.IS_RELEASED == 'true'
+        run: |
+          echo "VERSION=${{ needs.release-please.outputs.tag_name }}" >> "$GITHUB_ENV"
+      - name: tag name to release tag name
+        if: env.IS_RELEASED != 'true'
+        run: |
+          echo "VERSION=${{ github.sha }}" >> "$GITHUB_ENV"
+      - name: output release tag name
+        id: output_tag
+        env:
+          VERSION: ${{ env.VERSION }}
+        run: |
+          echo "tag=${VERSION}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Tag version"
+            printf '`%s`\n' "${VERSION}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+  docker-build:
+    needs:
+      - release-please
+      - set-tag-name
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+    env:
+      IS_RELEASED: ${{ needs.release-please.outputs.release_created }}
+      VERSION: ${{ needs.set-tag-name.outputs.tag }}
+      PLATFORM: ${{ matrix.platform == 'linux/amd64' && 'amd64' || matrix.platform == 'linux/arm64' && 'arm64' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: AWS of Public ECR accounts
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Login to Amazon ECR Public
+        id: login-ecr-public
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        with:
+          registry-type: public
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push to image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ env.VERSION }}-${{ env.PLATFORM }}
+            ${{ secrets.ECR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.VERSION }}-${{ env.PLATFORM }}
+          cache-from: type=gha,scope=${{ env.IMAGE_NAME }}-${{ env.PLATFORM }}
+          cache-to: type=gha,mode=max,scope=${{ env.IMAGE_NAME }}-${{ env.PLATFORM }}
+  combine-multi-arch-image:
+    needs:
+      - docker-build
+      - set-tag-name
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.set-tag-name.outputs.tag }}
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Enable buildx
+        shell: bash
+        run: docker buildx install
+      - name: Log in ghcr
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: AWS of Public ECR accounts
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Login to Amazon ECR Public
+        id: login-ecr-public
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        with:
+          registry-type: public
+      - parallel:
+          - name: Create and push multi-arch manifest to GHCR
+            shell: bash
+            env:
+              REGISTRY: ghcr.io/${{ github.repository_owner }}
+            run: |
+              IMAGE="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+              docker buildx imagetools create \
+                -t "$IMAGE" \
+                "$IMAGE-amd64" \
+                "$IMAGE-arm64"
+          - name: Create and push multi-arch manifest to ECR
+            shell: bash
+            env:
+              REGISTRY: ${{ secrets.ECR_REGISTRY }}
+            run: |
+              IMAGE="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+              docker buildx imagetools create \
+                -t "$IMAGE" \
+                "$IMAGE-amd64" \
+                "$IMAGE-arm64"
+
+  publish-mcp-registry:
+    needs:
+      - release-please
+      - set-tag-name
+      - combine-multi-arch-image
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Required for OIDC authentication to the MCP Registry
+      contents: read
+    env:
+      TAG: ${{ needs.set-tag-name.outputs.tag }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mcp-publisher
+        run: |
+          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+      - name: Set release version in server.json
+        run: |
+          VERSION="${TAG#v}"
+          IMAGE="ghcr.io/${{ github.repository_owner }}/${IMAGE_NAME}:${TAG}"
+          jq --arg v "$VERSION" --arg img "$IMAGE" \
+            '.version = $v | .packages[0].identifier = $img' \
+            server.json > server.tmp && mv server.tmp server.json
+      - name: Authenticate to MCP Registry
+        run: ./mcp-publisher login github-oidc
+      - name: Publish server to MCP Registry
+        run: ./mcp-publisher publish
+
+  goreleaser:
+    runs-on: ubuntu-latest
+    needs: release-please
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.tag_name || github.sha }}
+      - name: Create prerelease tag
+        if: ${{ needs.release-please.outputs.release_created != 'true' }}
+        run: |
+          BASE=$(jq -r '."."' release-please/manifest.json)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          git tag "v${BASE}-dev.${SHORT_SHA}"
+      - name: Setup app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: generate-token
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_PEM }}
+          owner: ${{ github.repository_owner }}
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run GoReleaser (Stable)
+        if: ${{ needs.release-please.outputs.release_created == 'true' }}
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: "~> 2"
+          args: release --clean --config .goreleaser.yaml
+        env:
+          GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+      - name: Run GoReleaser (Prerelease)
+        if: ${{ needs.release-please.outputs.release_created != 'true' }}
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: "~> 2"
+          args: release --clean --config .goreleaser.prerelease.yaml
+        env:
+          GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+
+  # manifold-guardrail（guardrails/ の別モジュール）のイメージ。リリースされたときだけ作る。
+  # Dockerfile はビルドをホストのアーキテクチャで行い GOARCH で切り替えるので、1 ジョブで
+  # 両アーキテクチャを作る。公開先は GHCR のみ（ECR にはリポジトリが無い）。
+  guardrails-image:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.guardrails_release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GUARDRAILS_IMAGE_NAME: manifold-guardrail
+      VERSION: v${{ needs.release-please.outputs.guardrails_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.guardrails_tag_name }}
+          persist-credentials: false
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push to image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: guardrails
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/${{ env.GUARDRAILS_IMAGE_NAME }}:${{ env.VERSION }}
+          cache-from: type=gha,scope=${{ env.GUARDRAILS_IMAGE_NAME }}
+          cache-to: type=gha,mode=max,scope=${{ env.GUARDRAILS_IMAGE_NAME }}
+
+  # manifold-guardrail のバイナリを、release-please が作ったリリースに添付する。
+  # タグが guardrails/vX.Y.Z の形（Go の入れ子モジュールの規約）で、GoReleaser（OSS 版）は
+  # タグの接頭辞を扱えないので、go build で作って添付する。
+  guardrails-binaries:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.guardrails_release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release-please.outputs.guardrails_tag_name }}
+      VERSION: ${{ needs.release-please.outputs.guardrails_version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.guardrails_tag_name }}
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: guardrails/go.mod
+          cache-dependency-path: guardrails/go.sum
+      - name: Build binaries
+        working-directory: guardrails
+        run: scripts/build-release.sh "${VERSION}" "${GITHUB_WORKSPACE}/dist"
+      - name: Upload binaries to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"

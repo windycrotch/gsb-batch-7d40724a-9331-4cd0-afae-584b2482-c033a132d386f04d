@@ -1,0 +1,26 @@
+{
+  "policies": {
+    "petstore-readers": {
+      "tools": [
+        "petstore/getpetbyid",
+        "petstore/findpetsbystatus",
+        "petstore/getinventory"
+      ]
+    },
+    "petstore-operators": {
+      "tools": ["petstore/*"]
+    },
+    "everything-readers": {
+      "tools": ["everything/echo", "everything/add"]
+    },
+    "everything-operators": {
+      "tools": ["everything/*"]
+    },
+    "pet-lookup": {
+      "tools": ["*/getpetbyid"]
+    },
+    "policy-authors": {
+      "catalog": true
+    }
+  }
+}

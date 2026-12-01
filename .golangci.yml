@@ -1,0 +1,104 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - containedctx
+    - contextcheck
+    - decorder
+    - durationcheck
+    - errname
+    - errorlint
+    - exhaustive
+    - ginkgolinter
+    - gocheckcompilerdirectives
+    - gocritic
+    - gocyclo
+    - gomoddirectives
+    - gomodguard_v2
+    - goprintffuncname
+    - gosec
+    - makezero
+    - nakedret
+    - nestif
+    - nilerr
+    - nilnil
+    - noctx
+    - nolintlint
+    - nonamedreturns
+    - nosprintfhostport
+    - predeclared
+    - promlinter
+    - revive
+    - rowserrcheck
+    - sqlclosecheck
+    - tagalign
+    - testableexamples
+    - testpackage
+    - tparallel
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - whitespace
+    - copyloopvar
+    - modernize
+  disable:
+    - nonamedreturns
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    govet:
+      disable:
+        - fieldalignment
+    gocyclo:
+      min-complexity: 20
+    gocognit:
+      min-complexity: 25
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+    # custom:
+    #   # Example custom config if needed
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gocyclo
+          - errcheck
+          - dupl
+          - gosec
+          - funlen
+          - unparam
+          - exhaustruct
+          - testpackage
+      # Gosecの特定ルールを除外
+      - text: "G104"
+        linters:
+          - gosec
+      - text: "G110|G112|G305"
+        linters:
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - golines
+    - goimports
+
+run:
+  allow-parallel-runners: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

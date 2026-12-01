@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - name: Start dependencies
+        run: docker compose up -d
+      - name: Run lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          install-mode: "none"
+          args: --timeout 5m --new-from-rev=origin/${{ github.base_ref }}
+      - name: Create coverage directory
+        run: mkdir -p coverage
+      - name: Run tests
+        run: make test
+      - name: Shutdown dependencies
+        if: always()
+        run: docker compose down
+
+  guardrails:
+    # guardrails は本体とは別の Go モジュール（guardrails/go.mod）。ci ジョブの lint / test は
+    # 入れ子のモジュールを見ないので、ここで検査する。
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - name: Run lint
+        run: make lint-guardrails
+      - name: Run tests
+        run: make test-guardrails
+
+  depgraph:
+    # 循環 import・層違反・重複・未使用コードなど、depgraph の error / warn を検出したら失敗する（設定は .depgraph.yml）。
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - name: Run depgraph
+        run: mise run depgraph:ci
+      - name: Shutdown dependencies
+        if: always()
+        run: docker compose --profile depgraph down

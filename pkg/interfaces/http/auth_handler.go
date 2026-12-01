@@ -1,0 +1,1567 @@
+package httphandler
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
+	"github.com/n-creativesystem/go-packages/lib/trace"
+	"github.com/nonchan7720/manifold/pkg/config"
+	"github.com/nonchan7720/manifold/pkg/infrastructure/store"
+	"github.com/nonchan7720/manifold/pkg/internal/client"
+	"github.com/nonchan7720/manifold/pkg/internal/contexts"
+	"github.com/nonchan7720/manifold/pkg/util"
+	"golang.org/x/oauth2"
+)
+
+// AuthSession 進行中の認証セッションのために、Redisに保存されたデータを保持。
+type AuthSession struct {
+	ClientID            string `json:"client_id,omitempty"`
+	RedirectURI         string `json:"redirect_uri,omitempty"`
+	State               string `json:"state,omitempty"`
+	CodeChallenge       string `json:"code_challenge,omitempty"`
+	CodeChallengeMethod string `json:"code_challenge_method,omitempty"`
+	Resource            string `json:"resource,omitempty"` // RFC 8707
+	// アップストリームのOAuth2設定のスナップショット（コールバック時に必要）
+	OAuth2ClientID     string   `json:"oauth2_client_id,omitempty"`
+	OAuth2ClientSecret string   `json:"oauth2_client_secret,omitempty"`
+	OAuth2TokenURL     string   `json:"oauth2_token_url,omitempty"`
+	OAuth2Scopes       []string `json:"oauth2_scopes,omitempty"`
+	// 上流認可サーバーへのリクエストで使用した PKCE code_verifier
+	UpstreamCodeVerifier string `json:"upstream_code_verifier,omitempty"`
+	MCPServerName        string `json:"mcp_server_name"`
+}
+
+// AuthCodeData 認証コードとトークンの交換に関するデータを保持。
+type AuthCodeData struct {
+	ClientID            string `json:"client_id,omitempty"`
+	CodeChallenge       string `json:"code_challenge"`
+	CodeChallengeMethod string `json:"code_challenge_method"`
+	Resource            string `json:"resource,omitempty"`
+	UpstreamTokenKey    string `json:"upstream_token_key"` // アップストリーム・トークンのRedisキー
+	MCPServerName       string `json:"mcp_server_name"`
+}
+
+// ClientRegistration 動的に登録された OAuth 2.0 クライアント（RFC 7591）を保持。
+type ClientRegistration struct {
+	ClientID                string   `json:"client_id"`
+	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+	ClientName              string   `json:"client_name,omitempty"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+}
+
+type StoreClientRegistration struct {
+	ClientRegistration
+	MCPServerName string `json:"mcp_server_name"`
+	// Source は登録経路（ClientSourceDCR / ClientSourceCIMD）。
+	Source string `json:"source,omitempty"`
+}
+
+// RefreshTokenSession リフレッシュトークン使用時に上流 OAuth2 設定を復元するためのデータ。
+type RefreshTokenSession struct {
+	OAuth2ClientID     string   `json:"oauth2_client_id"`
+	OAuth2ClientSecret string   `json:"oauth2_client_secret"`
+	OAuth2TokenURL     string   `json:"oauth2_token_url"`
+	OAuth2Scopes       []string `json:"oauth2_scopes"`
+	MCPServerName      string   `json:"mcp_server_name"`
+	Resource           string   `json:"resource,omitempty"`
+	ClientID           string   `json:"client_id,omitempty"`
+}
+
+// AuthHandler CLIおよびMCPクライアントの両方に対して、OAuth 2.1認証サーバーを実装。
+type AuthHandler struct {
+	store       store.Client
+	servers     config.Servers
+	mu          sync.RWMutex
+	tokenEncKey []byte
+	// httpClient は運用者が設定した上流 URL（OAuth の token/discovery など）の取得に使う。
+	// 既定は client.SafeHTTPClient()（SKIP_SECURE_CLIENT で private IP 制限を緩和できる）。
+	httpClient *http.Client
+	// cimdHTTPClient は下流クライアントが指定した CIMD client_id URL の取得に使う。
+	// 既定は client.StrictHTTPClient()（環境変数で private IP 制限を緩和できない）。
+	cimdHTTPClient *http.Client
+	cimd           config.CIMDConfig
+}
+
+type AuthHandlerOption func(h *AuthHandler)
+
+func WithEncryptKey(key []byte) AuthHandlerOption {
+	return func(h *AuthHandler) {
+		h.tokenEncKey = slices.Clone(key)
+	}
+}
+
+func WithEncryptKeyByBase64(key string) AuthHandlerOption {
+	v, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		panic(err)
+	}
+	return WithEncryptKey(v)
+}
+
+// WithCIMD は下流クライアントの CIMD 受け入れ設定を差し替える。
+func WithCIMD(cfg config.CIMDConfig) AuthHandlerOption {
+	return func(h *AuthHandler) {
+		h.cimd = cfg.WithDefaults()
+	}
+}
+
+// WithHTTPClient は外部 URL 取得に使う HTTP クライアントを差し替える（主にテスト用）。
+// 上流 URL 用（既定 client.SafeHTTPClient()）と CIMD client_id URL 用
+// （既定 client.StrictHTTPClient()）の両方を同じクライアントに置き換える。
+func WithHTTPClient(c *http.Client) AuthHandlerOption {
+	return func(h *AuthHandler) {
+		h.httpClient = c
+		h.cimdHTTPClient = c
+	}
+}
+
+func NewAuthHandler(
+	storeClient store.Client,
+	servers config.Servers,
+	opts ...AuthHandlerOption,
+) *AuthHandler {
+	h := &AuthHandler{
+		store:          storeClient,
+		servers:        servers,
+		httpClient:     client.SafeHTTPClient(),
+		cimdHTTPClient: client.StrictHTTPClient(),
+		cimd:           config.CIMDConfig{}.WithDefaults(),
+	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	if len(h.tokenEncKey) == 0 {
+		h.tokenEncKey = make([]byte, 32)
+		if _, err := rand.Read(h.tokenEncKey); err != nil {
+			panic(fmt.Sprintf("failed to generate token encryption key: %v", err))
+		}
+	}
+	return h
+}
+
+func (h *AuthHandler) RegisterRoutes(
+	mux *http.ServeMux,
+	pathServerName string,
+	middleware func(h http.HandlerFunc) http.HandlerFunc,
+) {
+	mux.HandleFunc(
+		fmt.Sprintf("GET /.well-known/oauth-protected-resource/mcp/{%s}", pathServerName),
+		middleware(wrapMCPServer(h.OauthProtectedResource)),
+	)
+	mux.HandleFunc(
+		fmt.Sprintf("GET /.well-known/oauth-authorization-server/mcp/{%s}", pathServerName),
+		middleware(wrapMCPServer(h.MetadataEndpoint)),
+	)
+	mux.HandleFunc(
+		fmt.Sprintf("GET /{%s}/auth/login", pathServerName),
+		middleware(wrapMCPServer(h.LoginEndpoint)),
+	)
+	mux.HandleFunc("GET /authorize", wrapMCPServer(h.LoginEndpoint))
+	mux.HandleFunc(
+		fmt.Sprintf("GET /{%s}/auth/callback", pathServerName),
+		middleware(wrapMCPServer(h.CallbackEndpoint)),
+	)
+	mux.HandleFunc("GET /callback", wrapMCPServer(h.CallbackEndpoint))
+	mux.HandleFunc(
+		fmt.Sprintf("POST /{%s}/auth/token", pathServerName),
+		middleware(wrapMCPServer(h.TokenEndpoint)),
+	)
+	mux.HandleFunc("POST /token", wrapMCPServer(h.TokenEndpoint))
+	// // Dynamic Client Registration (RFC 7591)
+	mux.HandleFunc(
+		fmt.Sprintf("POST /{%s}/auth/clients", pathServerName),
+		middleware(wrapMCPServer(h.RegisterClientEndpoint)),
+	)
+	mux.HandleFunc("POST /register", h.RegisterClientEndpointByClaudeCode)
+}
+
+func wrapMCPServer(
+	next func(w http.ResponseWriter, r *http.Request, srv *config.Server),
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/Middleware/WrapMCPServer")
+		defer func() { trace.EndSpan(ctx, nil) }()
+		*r = *r.WithContext(ctx)
+		srvCfg := contexts.FromServerContext(ctx)
+		next(w, r, srvCfg)
+	}
+}
+
+func (h *AuthHandler) OauthProtectedResource(
+	w http.ResponseWriter,
+	r *http.Request,
+	srv *config.Server,
+) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/OauthProtectedResource")
+	defer func() { trace.EndSpan(ctx, nil) }()
+
+	// ベース URL は外部から来る X-Forwarded-Proto と Host から組み立てるので、解析できない値も
+	// 来うる。そのまま u.JoinPath を呼ぶと nil で panic するため、400 で打ち切る。
+	u, err := url.Parse(h.getBaseURL(r))
+	if err != nil {
+		slog.WarnContext(ctx, "invalid base URL for protected resource metadata",
+			slog.String("server", srv.Name))
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	mcpServerURL := u.JoinPath("/mcp", srv.Name).String()
+	writeWellKnownMetadata(w, srv, map[string]any{
+		"authorization_servers":    []string{u.JoinPath("/mcp", srv.Name).String()},
+		"bearer_methods_supported": []string{"header"},
+		"resource":                 mcpServerURL,
+		"resource_documentation":   mcpServerURL,
+	})
+}
+
+// MetadataEndpoint serves /.well-known/oauth-authorization-server
+func (h *AuthHandler) MetadataEndpoint(w http.ResponseWriter, r *http.Request, srv *config.Server) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/MetadataEndpoint")
+	defer func() { trace.EndSpan(ctx, nil) }()
+
+	metadata := authorizationServerMetadata(h.getBaseURL(r), srv.Name)
+	if h.cimd.Enabled {
+		metadata["client_id_metadata_document_supported"] = true
+	}
+	writeWellKnownMetadata(w, srv, metadata)
+}
+
+// authorizationServerMetadata は RFC 8414 の認可サーバーメタデータのうち、設定に依らない部分を返す。
+func authorizationServerMetadata(baseURL, srvName string) map[string]any {
+	serverBaseURL := fmt.Sprintf("%s/%s", baseURL, srvName)
+	return map[string]any{
+		// RFC 8414: issuer は authorization_servers で公開した URL と一致しなければならない。
+		// OauthProtectedResource が "http://host/mcp/{name}" を返すので issuer も同じにする。
+		"issuer":                           fmt.Sprintf("%s/mcp/%s", baseURL, srvName),
+		"authorization_endpoint":           serverBaseURL + "/auth/login",
+		"token_endpoint":                   serverBaseURL + "/auth/token",
+		"registration_endpoint":            serverBaseURL + "/auth/clients",
+		"response_types_supported":         []string{"code"},
+		"grant_types_supported":            []string{"authorization_code", "refresh_token"},
+		"code_challenge_methods_supported": []string{"S256"},
+		"token_endpoint_auth_methods_supported": []string{
+			"none",
+			"client_secret_post",
+			"client_secret_basic",
+		},
+		"resource_indicators_supported": true,
+	}
+}
+
+// writeWellKnownMetadata は .well-known のメタデータ応答に共通する後処理を行う。
+// 上流 OAuth2 にスコープが設定されていれば scopes_supported を加え、JSON で書き出す。
+func writeWellKnownMetadata(w http.ResponseWriter, srv *config.Server, metadata map[string]any) {
+	if srv.OAuth2 != nil && len(srv.OAuth2.Scopes) > 0 {
+		metadata["scopes_supported"] = srv.OAuth2.Scopes
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(metadata)
+}
+
+// RegisterClientEndpoint POST /auth/clients リクエストを処理します（動的クライアント登録、RFC 7591）。
+func (h *AuthHandler) RegisterClientEndpoint(
+	w http.ResponseWriter,
+	r *http.Request,
+	srv *config.Server,
+) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/RegisterClientEndpoint")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	var req dcrRequest
+	if req, err = decodeDCRRequest(w, r); err != nil {
+		return
+	}
+	err = h.registerDCRClient(ctx, ctx, w, req, srv.Name)
+}
+
+var (
+	claudeCodeClientName = regexp.MustCompile(`Claude Code \(([^)]+)\)`)
+)
+
+// RegisterClientEndpointByClaudeCode POST /register リクエストを処理します（動的クライアント登録、RFC 7591）。
+// 登録を紐付ける MCP サーバーは client_name（"Claude Code (<MCP サーバー名>)"）から決める。
+func (h *AuthHandler) RegisterClientEndpointByClaudeCode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/RegisterClientEndpointByClaudeCode")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	var req dcrRequest
+	if req, err = decodeDCRRequest(w, r); err != nil {
+		return
+	}
+	var mcpName string
+	if match := claudeCodeClientName.FindStringSubmatch(req.ClientName); len(match) > 1 {
+		mcpName = match[1]
+	}
+	if mcpName == "" {
+		writeDCRError(w, http.StatusBadRequest, "invalid_client_name")
+		return
+	}
+	// このルートは wrapMCPServer を通らない。ストアへの書き込みは従来どおり
+	// このハンドラのスパンを含まない r.Context() で行う。
+	err = h.registerDCRClient(ctx, r.Context(), w, req, mcpName)
+}
+
+// dcrRequest は動的クライアント登録（RFC 7591）のリクエストボディ。
+type dcrRequest struct {
+	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+	ClientName              string   `json:"client_name"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+}
+
+// writeDCRError は動的クライアント登録の失敗応答（{"error": errCode}）を書き出す。
+func writeDCRError(w http.ResponseWriter, status int, errCode string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": errCode})
+}
+
+// decodeDCRRequest はボディを 1MB までに制限して DCR リクエストをデコードする。
+// 失敗したときは 400 invalid_client_metadata を書き込み、デコードのエラーを返す。
+func decodeDCRRequest(w http.ResponseWriter, r *http.Request) (dcrRequest, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req dcrRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeDCRError(w, http.StatusBadRequest, "invalid_client_metadata")
+		return dcrRequest{}, err
+	}
+	return req, nil
+}
+
+// registerDCRClient は redirect_uris を検証し、既定値を補ったうえでクライアントを mcpServerName に
+// 紐付けて登録し、201 で応答する。ctx はログ用、storeCtx はストアへの書き込み用のコンテキスト。
+// 失敗したときは応答を書き込んだうえで、呼び出し側のスパンに記録するエラーを返す
+// （redirect_uris が空のときは従来どおり nil を返す）。
+func (h *AuthHandler) registerDCRClient(
+	ctx, storeCtx context.Context,
+	w http.ResponseWriter,
+	req dcrRequest,
+	mcpServerName string,
+) error {
+	if len(req.RedirectURIs) == 0 {
+		writeDCRError(w, http.StatusBadRequest, "invalid_redirect_uri")
+		return nil
+	}
+
+	// redirect_uri スキームを検証（https または http://localhost のみ許可）
+	for _, uri := range req.RedirectURIs {
+		if err := validateRedirectURI(uri); err != nil {
+			slog.WarnContext(
+				ctx,
+				"invalid redirect_uri in client registration",
+				slog.String("uri", util.SanitizeLog(uri)),
+			)
+			writeDCRError(w, http.StatusBadRequest, "invalid_redirect_uri")
+			return err
+		}
+	}
+
+	if len(req.GrantTypes) == 0 {
+		req.GrantTypes = []string{"authorization_code"}
+	}
+	if len(req.ResponseTypes) == 0 {
+		req.ResponseTypes = []string{"code"}
+	}
+	if req.TokenEndpointAuthMethod == "" {
+		req.TokenEndpointAuthMethod = "none"
+	}
+
+	clientID := generateRandomString(32)
+	reg := ClientRegistration{
+		ClientID:                clientID,
+		ClientIDIssuedAt:        time.Now().Unix(),
+		RedirectURIs:            req.RedirectURIs,
+		GrantTypes:              req.GrantTypes,
+		ResponseTypes:           req.ResponseTypes,
+		ClientName:              req.ClientName,
+		TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+	}
+	storeReg := StoreClientRegistration{
+		ClientRegistration: reg,
+		MCPServerName:      mcpServerName,
+		Source:             ClientSourceDCR,
+	}
+	regJSON, err := json.Marshal(storeReg)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to marshal store registration", slog.Any("error", err))
+		writeDCRError(w, http.StatusInternalServerError, "server_error")
+		return err
+	}
+	if err = h.store.Set(
+		storeCtx,
+		dcrClientKeyPrefix+clientID,
+		regJSON,
+		90*24*time.Hour,
+	); err != nil {
+		slog.ErrorContext(ctx, "failed to store client registration", slog.Any("error", err))
+		writeDCRError(w, http.StatusInternalServerError, "server_error")
+		return err
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(reg)
+	return nil
+}
+
+// resolveUpstreamClient は下流の client_id に割り当てられた上流 OAuth2 クライアントを返す。
+// マッピングは上流の同意画面を下流クライアント名で表示させるためのもので、
+// 同意状態は上流が管理する（manifold 側に同意スキップの経路は無い）。
+func (h *AuthHandler) resolveUpstreamClient(
+	srv *config.Server,
+	downstreamClientID string,
+) (clientID, clientSecret string, err error) {
+	if srv.OAuth2 == nil {
+		return "", "", fmt.Errorf("%w: oauth2 is not configured", errInvalidClient)
+	}
+	if upstream, ok := srv.OAuth2.UpstreamClient(downstreamClientID); ok {
+		return upstream.ClientID, upstream.ClientSecret, nil
+	}
+	if srv.OAuth2.UnknownClientMode() == config.OAuth2UnknownClientReject {
+		return "", "", fmt.Errorf(
+			"%w: no upstream client is mapped for this downstream client", errInvalidClient,
+		)
+	}
+	return srv.OAuth2.ClientID, srv.OAuth2.ClientSecret, nil
+}
+
+// clientAllowedForServer は解決したクライアントが srv の認可エンドポイントを使ってよいかを返す。
+// Manifold は MCP サーバーごとに別の issuer を名乗るため、ある issuer で発行した client_id を
+// 別の issuer で受け付ける理由が無い。CIMD クライアントは MCPServerName を持たず、MCP サーバー
+// 横断で使えることが前提。srv が nil の経路は呼び出し側が MCPServerName からサーバーを解決する
+// ため必ず一致する。
+func clientAllowedForServer(clientReg *StoreClientRegistration, srv *config.Server) bool {
+	if srv == nil || clientReg.Source != ClientSourceDCR || clientReg.MCPServerName == "" {
+		return true
+	}
+	return clientReg.MCPServerName == srv.Name
+}
+
+type loginRequest struct {
+	codeChallenge       string
+	codeChallengeMethod string
+	clientID            string
+	redirectURI         string
+	state               string
+	resource            string
+}
+
+func loginRequestFromQuery(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+) (loginRequest, bool) {
+	q := r.URL.Query()
+	req := loginRequest{
+		codeChallenge:       q.Get("code_challenge"),
+		codeChallengeMethod: q.Get("code_challenge_method"),
+		clientID:            q.Get("client_id"),
+		redirectURI:         q.Get("redirect_uri"),
+		state:               q.Get("state"),
+		resource:            q.Get("resource"), // RFC 8707
+	}
+
+	slog.InfoContext(ctx, "LoginEndpoint called",
+		slog.String("client_id", util.SanitizeLog(req.clientID)),
+		slog.String("redirect_uri", util.SanitizeLog(req.redirectURI)),
+		slog.String("state_fp", util.Fingerprint(req.state)),
+		slog.Bool("has_code_challenge", req.codeChallenge != ""),
+	)
+
+	if req.codeChallenge == "" || req.codeChallengeMethod != "S256" {
+		slog.WarnContext(ctx, "invalid login request", slog.String("reason", "missing_pkce"))
+		http.Error(
+			w,
+			"invalid_request: code_challenge or code_challenge_method missing/invalid",
+			http.StatusBadRequest,
+		)
+		return loginRequest{}, false
+	}
+
+	if req.clientID == "" {
+		slog.ErrorContext(ctx, "failed to client_id is empty")
+		http.Error(w, "invalid_client_id", http.StatusBadRequest)
+		return loginRequest{}, false
+	}
+
+	return req, true
+}
+
+// resolveLoginClient は登録済み（DCR）または CIMD で解決したクライアントの
+// redirect_uri と照合してオープンリダイレクトを防ぐ。
+func (h *AuthHandler) resolveLoginClient(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req loginRequest,
+	srv *config.Server,
+) (*StoreClientRegistration, bool, error) {
+	clientReg, err := h.resolveClient(ctx, req.clientID)
+	if err != nil {
+		if !errors.Is(err, errInvalidClient) {
+			slog.ErrorContext(ctx, "failed to resolve client",
+				slog.String("client_id", util.SanitizeLog(req.clientID)),
+				slog.Any("error", err))
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return nil, false, err
+		}
+		slog.WarnContext(ctx, "unknown client_id in login request",
+			slog.String("client_id", util.SanitizeLog(req.clientID)),
+			slog.Any("error", err))
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return nil, false, err
+	}
+	if !clientAllowedForServer(clientReg, srv) {
+		slog.WarnContext(ctx, "downstream client is not registered for this server",
+			slog.String("client_id", util.SanitizeLog(req.clientID)),
+			slog.String("client_name", util.SanitizeLog(clientReg.ClientName)),
+			slog.String("registered_mcp_server_name", util.SanitizeLog(clientReg.MCPServerName)),
+			slog.String("mcp_server_name", srv.Name))
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return nil, false, nil
+	}
+	if !slices.Contains(clientReg.RedirectURIs, req.redirectURI) {
+		slog.WarnContext(ctx, "redirect_uri not registered for client",
+			slog.String("client_id", util.SanitizeLog(req.clientID)),
+			slog.String("redirect_uri", util.SanitizeLog(req.redirectURI)))
+		http.Error(w, "invalid_redirect_uri", http.StatusBadRequest)
+		return nil, false, nil
+	}
+	return clientReg, true, nil
+}
+
+func (h *AuthHandler) resolveLoginServer(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	srv *config.Server,
+	clientReg *StoreClientRegistration,
+) *config.Server {
+	if srv == nil {
+		if v, ok := h.servers[clientReg.MCPServerName]; ok {
+			srv = v
+		}
+	}
+	if srv == nil {
+		http.Error(w, "server not found", http.StatusNotFound)
+		return nil
+	}
+
+	// OAuth2 設定がない HTTP MCP バックエンドは OAuth2.1 Auto-Discovery を試みる。
+	// authValue / tokenExchange / googleServiceAccount で上流を認証しているサーバーは対象外:
+	// 検出結果を srv.OAuth2 に書き込むと transport の認証方式が oauth2 に切り替わり、
+	// 設定した認証が黙って無効化されたうえ下流のトークンが上流へ転送されてしまう。
+	// /register と /auth/login は未認証でも叩けるため、第三者がこの切り替えを起こせる。
+	if srv.OAuth2 == nil {
+		if !srv.IsMCPBackend() || srv.Transport != config.MCPTransportHTTP ||
+			srv.HasNonOAuth2BackendAuth() {
+			http.Error(w, "oauth2 not configured for this server", http.StatusInternalServerError)
+			return nil
+		}
+		discovered, err := h.discoverOAuth2(ctx, srv, h.getBaseURL(r))
+		if err != nil {
+			slog.ErrorContext(ctx, "oauth2 discovery failed",
+				slog.String("server", srv.Name), slog.String("error", err.Error()))
+			// 詳細はログにだけ残す。上流の応答に由来する文言を下流クライアントへ返さない。
+			http.Error(w, "oauth2 discovery failed", http.StatusInternalServerError)
+			return nil
+		}
+		srv.OAuth2 = discovered
+	}
+
+	return srv
+}
+
+func (h *AuthHandler) startUpstreamAuthorization(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	req loginRequest,
+	clientReg *StoreClientRegistration,
+	srv *config.Server,
+) error {
+	upstreamClientID, upstreamClientSecret, err := h.resolveUpstreamClient(srv, req.clientID)
+	if err != nil {
+		slog.WarnContext(ctx, "downstream client is not allowed for this server",
+			slog.String("client_id", util.SanitizeLog(req.clientID)),
+			slog.String("client_name", util.SanitizeLog(clientReg.ClientName)),
+			slog.String("mcp_server_name", srv.Name),
+			slog.Any("error", err))
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return err
+	}
+
+	sessionID := generateRandomString(32)
+	// 上流認可サーバー向けの PKCE verifier を生成（RFC 7636）
+	upstreamVerifier := generateRandomString(43)
+
+	session := AuthSession{
+		ClientID:             req.clientID,
+		RedirectURI:          req.redirectURI,
+		State:                req.state,
+		CodeChallenge:        req.codeChallenge,
+		CodeChallengeMethod:  req.codeChallengeMethod,
+		Resource:             req.resource,
+		OAuth2ClientID:       upstreamClientID,
+		OAuth2ClientSecret:   upstreamClientSecret,
+		OAuth2TokenURL:       srv.OAuth2.TokenURL,
+		OAuth2Scopes:         srv.OAuth2.Scopes,
+		UpstreamCodeVerifier: upstreamVerifier,
+		MCPServerName:        srv.Name,
+	}
+
+	baseURL := h.getBaseURL(r)
+	callbackURL := fmt.Sprintf("%s/%s/auth/callback", baseURL, srv.Name)
+
+	sessionJSON, _ := json.Marshal(session)
+	if err = h.store.Set(
+		ctx,
+		secretStoreKey(authSessionKeyPrefix, sessionID),
+		sessionJSON,
+		10*time.Minute,
+	); err != nil {
+		slog.ErrorContext(ctx, "failed to store auth session", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return err
+	}
+
+	oauthCfg := &oauth2.Config{
+		ClientID:     upstreamClientID,
+		ClientSecret: upstreamClientSecret,
+		RedirectURL:  callbackURL,
+		Scopes:       srv.OAuth2.Scopes,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  srv.OAuth2.AuthURL,
+			TokenURL: srv.OAuth2.TokenURL,
+		},
+	}
+	authCodeOpts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(upstreamVerifier)}
+	for name, value := range srv.OAuth2.AuthParams {
+		authCodeOpts = append(authCodeOpts, oauth2.SetAuthURLParam(name, value))
+	}
+	redirectURL := oauthCfg.AuthCodeURL(sessionID, authCodeOpts...)
+	http.Redirect(w, r, redirectURL, http.StatusFound)
+	return nil
+}
+
+func (h *AuthHandler) LoginEndpoint(w http.ResponseWriter, r *http.Request, srv *config.Server) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/LoginEndpoint")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	req, ok := loginRequestFromQuery(ctx, w, r)
+	if !ok {
+		return
+	}
+
+	clientReg, ok, err := h.resolveLoginClient(ctx, w, req, srv)
+	if !ok {
+		return
+	}
+
+	srv = h.resolveLoginServer(ctx, w, r, srv, clientReg)
+	if srv == nil {
+		return
+	}
+
+	if err = h.startUpstreamAuthorization(ctx, w, r, req, clientReg, srv); err != nil {
+		return
+	}
+}
+
+func (h *AuthHandler) CallbackEndpoint(
+	w http.ResponseWriter,
+	r *http.Request,
+	srv *config.Server,
+) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/CallbackEndpoint")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	q := r.URL.Query()
+	sessionID := q.Get("state")
+	code := q.Get("code")
+
+	slog.InfoContext(ctx, "CallbackEndpoint called",
+		slog.String("state_fp", util.Fingerprint(sessionID)),
+		slog.Bool("has_code", code != ""),
+	)
+
+	if sessionID == "" || code == "" {
+		slog.WarnContext(ctx, "callback missing params")
+		http.Error(w, "missing state or code", http.StatusBadRequest)
+		return
+	}
+
+	sessionJSON, err := h.getSecretKeyed(ctx, authSessionKeyPrefix, sessionID)
+	if err != nil {
+		err = sanitizeStoreErr("auth session not found", err)
+		slog.WarnContext(
+			ctx,
+			"session not found in redis",
+			slog.String("state_fp", util.Fingerprint(sessionID)),
+		)
+		http.Error(w, "invalid or expired session", http.StatusBadRequest)
+		return
+	}
+	var session AuthSession
+	if err = json.Unmarshal([]byte(sessionJSON), &session); err != nil {
+		slog.ErrorContext(ctx, "failed to unmarshal auth session", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	h.delSecretKeyed(ctx, authSessionKeyPrefix, sessionID)
+	if srv == nil {
+		if v, ok := h.servers[session.MCPServerName]; ok {
+			srv = v
+		}
+	}
+	if srv == nil {
+		http.Error(w, "server not found", http.StatusNotFound)
+		return
+	}
+
+	baseURL := h.getBaseURL(r)
+	callbackURL := fmt.Sprintf("%s/%s/auth/callback", baseURL, srv.Name)
+
+	// Exchange code with upstream OAuth2 server
+	upstreamToken, err := h.exchangeUpstreamToken(ctx, session, code, callbackURL)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to exchange code with upstream", slog.Any("error", err))
+		http.Error(w, "failed to authenticate with upstream", http.StatusInternalServerError)
+		return
+	}
+
+	tokenTTL := time.Hour
+	if !upstreamToken.Expiry.IsZero() {
+		if ttl := time.Until(upstreamToken.Expiry); ttl > 0 {
+			tokenTTL = ttl
+		}
+	}
+
+	tokenKey := "upstream_token:" + generateRandomString(32)
+	tokenJSON, err := json.Marshal(upstreamToken) //nolint: gosec
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to marshal upstream token", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	// AES-256-GCM でトークンを暗号化して保存（平文保存を防ぐ）
+	encryptedToken, err := h.encryptToken(tokenJSON)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to encrypt upstream token", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err = h.store.Set(ctx, tokenKey, encryptedToken, tokenTTL); err != nil {
+		slog.ErrorContext(ctx, "failed to store upstream token", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	if upstreamToken.RefreshToken != "" {
+		rtSession := RefreshTokenSession{
+			OAuth2ClientID:     session.OAuth2ClientID,
+			OAuth2ClientSecret: session.OAuth2ClientSecret,
+			OAuth2TokenURL:     session.OAuth2TokenURL,
+			OAuth2Scopes:       session.OAuth2Scopes,
+			MCPServerName:      srv.Name,
+			Resource:           session.Resource,
+			ClientID:           session.ClientID,
+		}
+		rtSessionJSON, _ := json.Marshal(rtSession)
+		encryptedRTSession, err := h.encryptToken(rtSessionJSON)
+		if err != nil {
+			slog.ErrorContext(ctx, "failed to encrypt refresh session", slog.Any("error", err))
+		} else if err = h.store.Set(ctx, secretStoreKey(refreshSessionKeyPrefix, upstreamToken.RefreshToken), encryptedRTSession, 30*24*time.Hour); err != nil {
+			slog.ErrorContext(ctx, "failed to store refresh session", slog.Any("error", err))
+		}
+	}
+
+	mcpCode := generateRandomString(32)
+	authCodeData := AuthCodeData{
+		ClientID:            session.ClientID,
+		CodeChallenge:       session.CodeChallenge,
+		CodeChallengeMethod: session.CodeChallengeMethod,
+		Resource:            session.Resource,
+		UpstreamTokenKey:    tokenKey,
+		MCPServerName:       srv.Name,
+	}
+	authCodeJSON, _ := json.Marshal(authCodeData)
+	if err = h.store.Set(
+		ctx,
+		secretStoreKey(authCodeKeyPrefix, mcpCode),
+		authCodeJSON,
+		5*time.Minute,
+	); err != nil {
+		slog.ErrorContext(ctx, "failed to store auth code", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	redirectURI := fmt.Sprintf("%s?code=%s&state=%s", session.RedirectURI, mcpCode, session.State)
+	http.Redirect(w, r, redirectURI, http.StatusFound)
+}
+
+func (h *AuthHandler) TokenEndpoint(
+	w http.ResponseWriter,
+	r *http.Request,
+	srv *config.Server,
+) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/TokenEndpoint")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MB limit
+	if err = r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	grantType := r.FormValue("grant_type")
+	code := r.FormValue("code")
+	codeVerifier := r.FormValue("code_verifier")
+	clientID := r.FormValue("client_id")
+	resource := r.FormValue("resource") // RFC 8707
+
+	slog.InfoContext(ctx, "TokenEndpoint called",
+		slog.String("grant_type", util.SanitizeLog(grantType)),
+		slog.Bool("has_code", code != ""),
+		slog.Bool("has_verifier", codeVerifier != ""),
+	)
+
+	if grantType == "refresh_token" {
+		h.handleRefreshTokenGrant(w, r, clientID)
+		return
+	}
+
+	if grantType != "authorization_code" {
+		slog.WarnContext(
+			ctx,
+			"unsupported grant type",
+			slog.String("grant_type", util.SanitizeLog(grantType)),
+		)
+		http.Error(w, "unsupported_grant_type", http.StatusBadRequest)
+		return
+	}
+
+	if code == "" || codeVerifier == "" {
+		slog.WarnContext(ctx, "missing code or verifier")
+		http.Error(w, "missing code or code_verifier", http.StatusBadRequest)
+		return
+	}
+
+	authCodeJSON, err := h.getSecretKeyed(ctx, authCodeKeyPrefix, code)
+	if err != nil {
+		err = sanitizeStoreErr("auth code not found", err)
+		slog.WarnContext(
+			ctx,
+			"auth code not found in redis",
+			slog.String("code_fp", util.Fingerprint(code)),
+		)
+		http.Error(w, "invalid or expired code", http.StatusBadRequest)
+		return
+	}
+	var authCodeData AuthCodeData
+	if err = json.Unmarshal([]byte(authCodeJSON), &authCodeData); err != nil {
+		slog.ErrorContext(ctx, "failed to unmarshal auth code data", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	// client_id をコード発行時のクライアントと照合
+	if authCodeData.ClientID != "" && clientID != authCodeData.ClientID {
+		slog.WarnContext(ctx, "client_id mismatch in token request",
+			slog.String("expected", authCodeData.ClientID),
+			slog.String("got", util.SanitizeLog(clientID)))
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+
+	// Verify PKCE S256
+	expectedChallenge := generateS256Challenge(codeVerifier)
+	if expectedChallenge != authCodeData.CodeChallenge {
+		http.Error(w, "invalid code_verifier", http.StatusBadRequest)
+		return
+	}
+
+	// Validate resource parameter (RFC 8707): if both sides specify resource, they must match
+	if resource != "" && authCodeData.Resource != "" && resource != authCodeData.Resource {
+		http.Error(w, "invalid_target: resource parameter mismatch", http.StatusBadRequest)
+		return
+	}
+
+	h.delSecretKeyed(ctx, authCodeKeyPrefix, code)
+
+	encryptedToken, err := h.store.Get(ctx, authCodeData.UpstreamTokenKey)
+	if err != nil {
+		slog.ErrorContext(ctx, "upstream token not found in redis", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	tokenJSON, err := h.decryptToken(encryptedToken)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to decrypt upstream token", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	var upstreamToken oauth2.Token
+	if err = json.Unmarshal(tokenJSON, &upstreamToken); err != nil {
+		slog.ErrorContext(ctx, "failed to unmarshal upstream token", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	var expiresIn int64
+	if !upstreamToken.Expiry.IsZero() {
+		if secs := int64(time.Until(upstreamToken.Expiry).Seconds()); secs > 0 {
+			expiresIn = secs
+		}
+	}
+
+	resp := map[string]any{
+		"access_token": upstreamToken.AccessToken,
+		"token_type":   upstreamToken.TokenType,
+		"expires_in":   expiresIn,
+	}
+	if upstreamToken.RefreshToken != "" {
+		resp["refresh_token"] = upstreamToken.RefreshToken
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// upstreamAuthStyle は上流トークンエンドポイントへのクライアント認証方式を返す。
+//
+// client_secret が空のパブリッククライアント（CIMD など）では、x/oauth2 の自動検出が
+// まず Basic 認証ヘッダで試し、上流が invalid_client を返すと同じ認可コードを
+// client_id をボディに載せて再送する。最初の失敗で認可コードを失効させる認可サーバーでは
+// ログインが失敗するため、最初から AuthStyleInParams に固定する。
+// client_secret がある場合は従来どおり自動検出に任せる。
+func upstreamAuthStyle(clientSecret string) oauth2.AuthStyle {
+	if clientSecret == "" {
+		return oauth2.AuthStyleInParams
+	}
+	return oauth2.AuthStyleAutoDetect
+}
+
+func (h *AuthHandler) exchangeUpstreamToken(
+	ctx context.Context,
+	session AuthSession,
+	code, callbackURL string,
+) (_ *oauth2.Token, rErr error) {
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/exchangeUpstreamToken")
+	defer func() { trace.EndSpan(ctx, rErr) }()
+
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, h.httpClient)
+	oauthCfg := &oauth2.Config{
+		ClientID:     session.OAuth2ClientID,
+		ClientSecret: session.OAuth2ClientSecret,
+		RedirectURL:  callbackURL,
+		Scopes:       session.OAuth2Scopes,
+		Endpoint: oauth2.Endpoint{
+			TokenURL:  session.OAuth2TokenURL,
+			AuthStyle: upstreamAuthStyle(session.OAuth2ClientSecret),
+		},
+	}
+	var opts []oauth2.AuthCodeOption
+	if session.UpstreamCodeVerifier != "" {
+		opts = append(opts, oauth2.VerifierOption(session.UpstreamCodeVerifier))
+	}
+	token, err := oauthCfg.Exchange(ctx, code, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("upstream token exchange failed: %w", err)
+	}
+	return token, nil
+}
+
+var (
+	//go:embed initialize.json
+	initializeJSON string
+)
+
+// discoverOAuth2 は HTTP MCP バックエンドに対して OAuth2 エンドポイントを自動発見し、
+// Dynamic Client Registration で ClientID を取得して config.OAuth2 を返す。
+// 結果は h.servers にキャッシュされる。
+func (h *AuthHandler) discoverOAuth2(
+	ctx context.Context,
+	srv *config.Server,
+	gatewayBaseURL string,
+) (_ *config.OAuth2, rErr error) {
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/discoverOAuth2")
+	defer func() { trace.EndSpan(ctx, rErr) }()
+	// キャッシュを確認
+	h.mu.RLock()
+	if cached, ok := h.servers[srv.Name]; ok && cached.OAuth2 != nil {
+		h.mu.RUnlock()
+		return cached.OAuth2, nil
+	}
+	h.mu.RUnlock()
+
+	// Step 1: バックエンドに probe リクエストを送り 401 を取得
+	wwwAuthenticate, err := sendProbeRequest(ctx, srv.URL, h.httpClient)
+	if err != nil {
+		return nil, err
+	}
+	// Step 2/3: Protected Resource Metadata を取得して認可サーバーを特定
+	authorizationServers, err := h.discoverAuthorizationServers(ctx, srv.URL, wwwAuthenticate)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 4: 認可サーバーのメタデータを取得
+	var (
+		authMeta *oauthex.AuthServerMeta
+		method   config.ClientRegistration
+		lastErr  error
+	)
+	for _, server := range authorizationServers {
+		meta, err := getAuthMetadata(ctx, server, h.httpClient)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		// クライアント登録手段（CIMD か DCR）を持たないサーバーは採用しない。
+		m, ok := selectRegistrationMethod(srv, meta)
+		if !ok {
+			lastErr = fmt.Errorf(
+				"authorization server %s %s",
+				server, describeRegistrationUnsupported(srv),
+			)
+			continue
+		}
+		authMeta = meta
+		method = m
+		break
+	}
+
+	if authMeta == nil {
+		if lastErr == nil {
+			lastErr = errors.New("no authorization server found")
+		}
+		return nil, lastErr
+	}
+
+	// Step 5: ClientID/ClientSecret を決定する。
+	// 方式は Step 4 で選んだ method に従う（未設定時は CIMD 優先、無理なら DCR）。
+	clientID := ""
+	clientSecret := ""
+	if srv.ClientRegistration == "" && method == config.ClientRegistrationDCR &&
+		srv.CIMDClientID != "" {
+		slog.WarnContext(
+			ctx,
+			"upstream does not support cimd; falling back to dynamic client registration",
+			slog.String("server", srv.Name),
+		)
+	}
+	switch method {
+	case config.ClientRegistrationCIMD:
+		clientID = srv.CIMDClientID
+	case config.ClientRegistrationDCR:
+		callbackURL := fmt.Sprintf("%s/%s/auth/callback", gatewayBaseURL, srv.Name)
+		regResp, err := oauthex.RegisterClient(ctx, authMeta.RegistrationEndpoint,
+			&oauthex.ClientRegistrationMetadata{
+				RedirectURIs: []string{callbackURL},
+				ClientName:   "manifold",
+				GrantTypes:   []string{"authorization_code", "refresh_token"},
+			}, h.httpClient)
+		if err != nil {
+			return nil, fmt.Errorf("dynamic client registration: %w", sanitizeDCRError(err))
+		}
+		clientID = regResp.ClientID
+		clientSecret = regResp.ClientSecret
+	}
+
+	oauth2cfg := &config.OAuth2{
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		AuthURL:      authMeta.AuthorizationEndpoint,
+		TokenURL:     authMeta.TokenEndpoint,
+		Scopes:       authMeta.ScopesSupported,
+	}
+
+	// キャッシュに保存
+	h.mu.Lock()
+	if s, ok := h.servers[srv.Name]; ok {
+		s.OAuth2 = oauth2cfg
+	}
+	h.mu.Unlock()
+
+	slog.InfoContext(ctx, "oauth2 discovered for mcp backend",
+		slog.String("server", srv.Name),
+		slog.String("auth_url", oauth2cfg.AuthURL),
+		slog.String("token_url", oauth2cfg.TokenURL),
+		slog.String("client_id", oauth2cfg.ClientID),
+		slog.String("client_registration", string(method)),
+		slog.Bool("cimd", method == config.ClientRegistrationCIMD),
+	)
+	return oauth2cfg, nil
+}
+
+// selectRegistrationMethod は meta の認可サーバーで manifold が使うクライアント登録方式を返す。
+// clientRegistration 未設定なら、設定済みの cimdClientID を CIMD で使えれば CIMD、
+// 次に registration_endpoint があれば DCR。cimd / dcr 指定時はその方式のみを判定し、
+// フォールバックしない。使える方式が無ければ false。
+func selectRegistrationMethod(
+	srv *config.Server,
+	meta *oauthex.AuthServerMeta,
+) (config.ClientRegistration, bool) {
+	canCIMD := srv.CIMDClientID != "" && meta.ClientIDMetadataDocumentSupported
+	canDCR := meta.RegistrationEndpoint != ""
+	switch srv.ClientRegistration {
+	case config.ClientRegistrationCIMD:
+		return config.ClientRegistrationCIMD, canCIMD
+	case config.ClientRegistrationDCR:
+		return config.ClientRegistrationDCR, canDCR
+	}
+	if canCIMD {
+		return config.ClientRegistrationCIMD, true
+	}
+	return config.ClientRegistrationDCR, canDCR
+}
+
+// describeRegistrationUnsupported はエラーメッセージ用に、srv の登録方式が使えない理由を説明する。
+func describeRegistrationUnsupported(srv *config.Server) string {
+	switch srv.ClientRegistration {
+	case config.ClientRegistrationCIMD:
+		return "does not support cimd (client_id_metadata_document_supported) " +
+			"and clientRegistration is cimd"
+	case config.ClientRegistrationDCR:
+		return "has no registration_endpoint and clientRegistration is dcr"
+	}
+	return "supports neither cimd nor dynamic client registration"
+}
+
+func (h *AuthHandler) getBaseURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	// リバプロがいる場合
+	if forwardedProto := r.Header.Get("X-Forwarded-Proto"); forwardedProto != "" {
+		scheme = forwardedProto
+	}
+	return fmt.Sprintf("%s://%s", scheme, r.Host)
+}
+
+func generateRandomString(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.URLEncoding.EncodeToString(b)[:n]
+}
+
+func generateS256Challenge(codeVerifier string) string {
+	hash := sha256.Sum256([]byte(codeVerifier))
+	return base64.RawURLEncoding.EncodeToString(hash[:])
+}
+
+// sendProbeRequest は MCP バックエンドへ initialize を送り、401 の WWW-Authenticate を返す。
+// c が nil の場合は http.DefaultClient を使う（本番では NewAuthHandler が
+// SSRF 対策済みの SafeHTTPClient を必ず設定する）。
+func sendProbeRequest(ctx context.Context, url string, c *http.Client) (_ []string, rErr error) {
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/sendProbeRequest")
+	defer func() { trace.EndSpan(ctx, rErr) }()
+
+	probeReq, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		url,
+		strings.NewReader(initializeJSON),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("probe request build failed: %w", err)
+	}
+	probeReq.Header.Set("Content-Type", "application/json")
+	probeReq.Header.Set("Accept", "application/json, text/event-stream")
+
+	if c == nil {
+		c = http.DefaultClient
+	}
+	probeResp, err := c.Do(probeReq)
+	if err != nil {
+		return nil, fmt.Errorf("probe request failed: %w", err)
+	}
+	defer probeResp.Body.Close()
+
+	if probeResp.StatusCode != http.StatusUnauthorized {
+		return nil, fmt.Errorf(
+			"backend did not return 401 (got %d); cannot discover OAuth2",
+			probeResp.StatusCode,
+		)
+	}
+	return probeResp.Header["Www-Authenticate"], nil
+}
+
+// discoverAuthorizationServers は Protected Resource Metadata を取得し、認可サーバー一覧を返す。
+//
+// WWW-Authenticate の resource_metadata から取得する場合、RFC 9728 §3.3 に従い
+// メタデータの resource はリクエスト先 URL (resourceURL) と一致しなければならない。
+// resource_metadata がない場合は RFC 9728 §3.1 に従い、パスを挿入した well-known URL、
+// ホスト直下の well-known URL の順に試す。この場合の resource の期待値は
+// well-known URL からの逆変換で求める。
+func (h *AuthHandler) discoverAuthorizationServers(
+	ctx context.Context,
+	resourceURL string,
+	wwwAuthenticate []string,
+) ([]string, error) {
+	resourceMetaURL, err := getResourceMetadata(wwwAuthenticate)
+	if err == nil {
+		return getAuthorizationServers(ctx, resourceMetaURL, resourceURL, h.httpClient)
+	}
+	u, parseErr := url.Parse(resourceURL)
+	if parseErr != nil {
+		return nil, err
+	}
+	const wellKnown = "/.well-known/oauth-protected-resource"
+	base := fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, wellKnown)
+	candidates := []string{base}
+	if p := strings.TrimSuffix(u.Path, "/"); p != "" {
+		candidates = []string{base + p, base}
+	}
+	var lastErr error
+	for _, metaURL := range candidates {
+		servers, gErr := getAuthorizationServers(
+			ctx,
+			metaURL,
+			resourceURLFromMetaURL(metaURL),
+			h.httpClient,
+		)
+		if gErr == nil {
+			return servers, nil
+		}
+		lastErr = gErr
+	}
+	return nil, lastErr
+}
+
+func getResourceMetadata(wwwAuthenticate []string) (string, error) {
+	challenges, err := oauthex.ParseWWWAuthenticate(wwwAuthenticate)
+	if err != nil || len(challenges) == 0 {
+		return "", fmt.Errorf("could not parse WWW-Authenticate header from backend")
+	}
+	var resourceMetaURL string
+	for _, c := range challenges {
+		if u, ok := c.Params["resource_metadata"]; ok {
+			resourceMetaURL = u
+			break
+		}
+	}
+	if resourceMetaURL == "" {
+		return "", fmt.Errorf("no resource_metadata found in WWW-Authenticate")
+	}
+	return resourceMetaURL, nil
+}
+
+// resourceURLFromMetaURL は RFC 9728 の逆変換で Protected Resource Metadata URL から
+// リソース URL を導出する。
+// 例: https://host/.well-known/oauth-protected-resource/mcp → https://host/mcp
+func resourceURLFromMetaURL(metaURL string) string {
+	const wellKnownPrefix = "/.well-known/oauth-protected-resource"
+	u, err := url.Parse(metaURL)
+	if err != nil {
+		return metaURL
+	}
+	u.Path = strings.TrimPrefix(u.Path, wellKnownPrefix)
+	u.RawPath = ""
+	return u.String()
+}
+
+func getAuthorizationServers(
+	ctx context.Context,
+	resourceMetaURL, url string,
+	c *http.Client,
+) (_ []string, rErr error) {
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/getAuthorizationServers")
+	defer func() { trace.EndSpan(ctx, rErr) }()
+
+	prm, err := oauthex.GetProtectedResourceMetadata(ctx, resourceMetaURL, url, c)
+	if err != nil {
+		return nil, fmt.Errorf("get protected resource metadata: %w", err)
+	}
+	if len(prm.AuthorizationServers) == 0 {
+		return nil, fmt.Errorf("no authorization_servers in protected resource metadata")
+	}
+	return prm.AuthorizationServers, nil
+}
+
+func getAuthMetadata(
+	ctx context.Context,
+	authorizationServer string,
+	c *http.Client,
+) (_ *oauthex.AuthServerMeta, rErr error) {
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/getAuthMetadata")
+	defer func() { trace.EndSpan(ctx, rErr) }()
+
+	authMeta, err := mcpauth.GetAuthServerMetadata(ctx, authorizationServer, c)
+	if err != nil {
+		return nil, fmt.Errorf("get auth server metadata: %w", err)
+	}
+	if authMeta == nil {
+		return nil, fmt.Errorf("no auth server metadata found at %s", authorizationServer)
+	}
+	return authMeta, nil
+}
+
+// handleRefreshTokenGrant は grant_type=refresh_token のリクエストを処理する。
+// 上流 OAuth2 サーバーに対してトークンリフレッシュを委譲し、新しいアクセストークンを返す。
+func (h *AuthHandler) handleRefreshTokenGrant(
+	w http.ResponseWriter,
+	r *http.Request,
+	clientID string,
+) {
+	ctx := r.Context()
+	ctx = trace.StartSpan(ctx, "httphandler/AuthHandler/handleRefreshTokenGrant")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	refreshToken := r.FormValue("refresh_token")
+	if refreshToken == "" {
+		http.Error(w, "missing refresh_token", http.StatusBadRequest)
+		return
+	}
+
+	encryptedRTSession, err := h.getSecretKeyed(r.Context(), refreshSessionKeyPrefix, refreshToken)
+	if err != nil {
+		err = sanitizeStoreErr("refresh session not found", err)
+		slog.WarnContext(
+			ctx,
+			"refresh session not found",
+			slog.String("refresh_token_fp", util.Fingerprint(refreshToken)),
+			slog.Any("error", err),
+		)
+		http.Error(w, "invalid_grant", http.StatusBadRequest)
+		return
+	}
+	rtSessionJSON, err := h.decryptToken(encryptedRTSession)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to decrypt refresh session", slog.Any("error", err))
+		http.Error(w, "invalid_grant", http.StatusUnauthorized)
+		return
+	}
+	var rtSession RefreshTokenSession
+	if err = json.Unmarshal(rtSessionJSON, &rtSession); err != nil {
+		slog.ErrorContext(ctx, "failed to unmarshal refresh session", slog.Any("error", err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	if rtSession.ClientID != "" && clientID != rtSession.ClientID {
+		slog.WarnContext(ctx, "client_id mismatch in refresh request",
+			slog.String("expected", rtSession.ClientID),
+			slog.String("got", util.SanitizeLog(clientID)))
+		http.Error(w, "invalid_client", http.StatusUnauthorized)
+		return
+	}
+
+	oauthCfg := &oauth2.Config{
+		ClientID:     rtSession.OAuth2ClientID,
+		ClientSecret: rtSession.OAuth2ClientSecret,
+		Scopes:       rtSession.OAuth2Scopes,
+		Endpoint: oauth2.Endpoint{
+			TokenURL:  rtSession.OAuth2TokenURL,
+			AuthStyle: upstreamAuthStyle(rtSession.OAuth2ClientSecret),
+		},
+	}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, h.httpClient)
+	ts := oauthCfg.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken})
+	newToken, err := ts.Token()
+	if err != nil {
+		slog.ErrorContext(ctx, "upstream refresh failed", slog.Any("error", err))
+		http.Error(w, "invalid_grant", http.StatusUnauthorized)
+		return
+	}
+
+	h.delSecretKeyed(r.Context(), refreshSessionKeyPrefix, refreshToken)
+	if newToken.RefreshToken != "" {
+		rtSessionJSON2, _ := json.Marshal(rtSession)
+		encryptedNew, err := h.encryptToken(rtSessionJSON2)
+		if err != nil {
+			slog.ErrorContext(ctx, "failed to encrypt new refresh session", slog.Any("error", err))
+		} else if err = h.store.Set(r.Context(), secretStoreKey(refreshSessionKeyPrefix, newToken.RefreshToken), encryptedNew, 30*24*time.Hour); err != nil {
+			slog.ErrorContext(ctx, "failed to store new refresh session", slog.Any("error", err))
+		}
+	}
+
+	var expiresIn int64
+	if !newToken.Expiry.IsZero() {
+		if secs := int64(time.Until(newToken.Expiry).Seconds()); secs > 0 {
+			expiresIn = secs
+		}
+	}
+
+	resp := map[string]any{
+		"access_token": newToken.AccessToken,
+		"token_type":   newToken.TokenType,
+		"expires_in":   expiresIn,
+	}
+	if newToken.RefreshToken != "" {
+		resp["refresh_token"] = newToken.RefreshToken
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// encryptToken は平文バイト列を AES-256-GCM で暗号化し、base64 エンコードした文字列を返す。
+func (h *AuthHandler) encryptToken(plaintext []byte) (string, error) {
+	block, err := aes.NewCipher(h.tokenEncKey)
+	if err != nil {
+		return "", fmt.Errorf("create cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("create GCM: %w", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("generate nonce: %w", err)
+	}
+	// nonce をプレフィックスとして暗号文に結合
+	ciphertext := gcm.Seal(nonce, nonce, plaintext, nil)
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+// decryptToken は encryptToken で暗号化された base64 文字列を復号する。
+func (h *AuthHandler) decryptToken(encoded string) ([]byte, error) {
+	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("base64 decode: %w", err)
+	}
+	block, err := aes.NewCipher(h.tokenEncKey)
+	if err != nil {
+		return nil, fmt.Errorf("create cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("create GCM: %w", err)
+	}
+	nonceSize := gcm.NonceSize()
+	if len(ciphertext) < nonceSize {
+		return nil, fmt.Errorf("ciphertext too short")
+	}
+	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
+	return gcm.Open(nil, nonce, ciphertext, nil)
+}
+
+// 秘匿値（state・認可コード・上流のリフレッシュトークン）から作るストアキーの接頭辞。
+const (
+	authSessionKeyPrefix    = "auth_session:"
+	authCodeKeyPrefix       = "auth_code:"
+	refreshSessionKeyPrefix = "refresh_session:"
+)
+
+// secretStoreKey は秘匿値 secret をそのまま含まないストアキーを返す。
+// キーはストア層のスパン・Redis のコマンド・永続化されたデータ（RDB/AOF・SQLite ファイル）に
+// 平文で現れるため、SHA-256 にしてから使う。値はリクエストで受け取った秘匿値から毎回
+// 計算できるので、ハッシュにしても引き当てられる。
+//
+// 旧形式のキー（prefix + 秘匿値）とは先頭を変えて名前空間を分ける。prefix の後ろに
+// ハッシュを続ける形だと、ハッシュ済みキーの後半を秘匿値として送ったとき、旧形式への
+// フォールバック（getSecretKeyed）で同じキーに当たってしまう。
+func secretStoreKey(prefix, secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hashedSecretKeyPrefix + prefix + hex.EncodeToString(sum[:])
+}
+
+// hashedSecretKeyPrefix は secretStoreKey のキーの先頭。旧形式のキーは
+// authSessionKeyPrefix などで始まるため、これで始まることはない。
+const hashedSecretKeyPrefix = "sha256/"
+
+// getSecretKeyed は secretStoreKey のキーで値を引く。見つからなければ、秘匿値をそのまま
+// キーにしていた旧形式（1.25.0 以前）でも引く。アップグレード前に発行したリフレッシュ
+// トークン（30 日有効）や、ローリングアップデート中に旧レプリカが保存したセッションを
+// 失効させないための互換経路。
+func (h *AuthHandler) getSecretKeyed(ctx context.Context, prefix, secret string) (string, error) {
+	v, err := h.store.Get(ctx, secretStoreKey(prefix, secret))
+	if err == nil || !errors.Is(err, store.ErrNotFound) {
+		return v, err
+	}
+	return h.store.Get(ctx, prefix+secret)
+}
+
+// delSecretKeyed は getSecretKeyed が引き得る両方の形式のキーを消す。
+func (h *AuthHandler) delSecretKeyed(ctx context.Context, prefix, secret string) {
+	_ = h.store.Del(ctx, secretStoreKey(prefix, secret))
+	_ = h.store.Del(ctx, prefix+secret)
+}
+
+// sanitizeDCRError は oauthex.RegisterClient のエラーから上流の応答本文を取り除く。
+// go-sdk は 2xx 応答を decode できなかったときや想定外のステータスのとき、応答本文を
+// そのままエラー文に埋め込む。2xx の本文には発行された client_secret が含まれ得るため、
+// そのままログに出すと秘匿値が漏れる。RFC 7591 のエラー応答（error / error_description）と
+// 通信エラーはそのまま返す。
+func sanitizeDCRError(err error) error {
+	if regErr, ok := errors.AsType[*oauthex.ClientRegistrationError](err); ok {
+		return regErr
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		return fmt.Errorf("registration request failed: %w", urlErr)
+	}
+	// 応答の decode 失敗・必須フィールド欠落・想定外のステータスなど。本文を含み得るので
+	// 文言は使わない。
+	return errors.New("registration failed (upstream response body omitted)")
+}
+
+// sanitizeStoreErr は秘匿値（認可コード・state・リフレッシュトークン）をキーに含む
+// ストア参照のエラーから、キーが埋め込まれたメッセージを取り除く。
+// ストア実装は未検出時に "key not found: <key>: ..." を返すため、そのままログや
+// スパン（trace.EndSpan）に記録すると秘匿値が漏れる。
+// errors.Is(err, store.ErrNotFound) の判定は維持する。
+func sanitizeStoreErr(msg string, err error) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%s: %w", msg, store.ErrNotFound)
+	}
+	return fmt.Errorf("%s: %w", msg, err)
+}
+
+// validateRedirectURI は redirect_uri が許可されたスキームを使用しているか検証する。
+// https:// と http://localhost (127.0.0.1, ::1) のみ許可。
+func validateRedirectURI(rawURI string) error {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return fmt.Errorf("invalid redirect_uri: %w", err)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("redirect_uri must not contain a fragment")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+	}
+	return fmt.Errorf("redirect_uri must use https or http://localhost")
+}

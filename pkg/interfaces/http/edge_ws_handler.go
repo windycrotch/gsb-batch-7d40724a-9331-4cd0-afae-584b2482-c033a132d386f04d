@@ -1,0 +1,319 @@
+package httphandler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/google/uuid"
+	"github.com/n-creativesystem/go-packages/lib/trace"
+	"github.com/nonchan7720/manifold/pkg/config"
+	domainedge "github.com/nonchan7720/manifold/pkg/domain/edge"
+	"github.com/nonchan7720/manifold/pkg/internal/mcpsrv"
+	edgeservices "github.com/nonchan7720/manifold/pkg/services/edge"
+)
+
+const (
+	edgeHeartbeatSec     = 20
+	edgeHeartbeatTimeout = 2 * edgeHeartbeatSec * time.Second
+	edgeAuthTimeout      = 5 * time.Second
+	// closeStatusUnauthorized is a private-use WebSocket close code (RFC 6455
+	// §7.4.2, 4000-4999 range) signalling a failed/absent edge token auth.
+	closeStatusUnauthorized websocket.StatusCode = 4401
+)
+
+// EdgeWSHandler serves GET /edge/ws: the browser extension's outbound
+// WebSocket connection for the WebMCP reverse-connection gateway (see
+// docs/design/webmcp-reverse-gateway.ja.md).
+type EdgeWSHandler struct {
+	edgeCfg config.EdgeConfig
+	pairing *edgeservices.PairingService
+	gateway *mcpsrv.ReverseGateway
+}
+
+// NewEdgeWSHandler creates an EdgeWSHandler.
+func NewEdgeWSHandler(
+	edgeCfg config.EdgeConfig,
+	pairing *edgeservices.PairingService,
+	gateway *mcpsrv.ReverseGateway,
+) *EdgeWSHandler {
+	return &EdgeWSHandler{edgeCfg: edgeCfg.WithDefaults(), pairing: pairing, gateway: gateway}
+}
+
+// ServeHTTP implements http.Handler for GET /edge/ws.
+func (h *EdgeWSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx := trace.StartSpan(r.Context(), "httphandler/EdgeWSHandler/ServeHTTP")
+	var err error
+	defer func() { trace.EndSpan(ctx, err) }()
+
+	if h.edgeCfg.Auth == config.EdgeAuthForwardAuth {
+		http.Error(
+			w,
+			"edge.auth=forwardAuth is not implemented yet",
+			http.StatusNotImplemented,
+		)
+		return
+	}
+
+	// 拡張(chrome-extension://)からの接続は同一オリジンにならないため、Origin 検証は
+	// first-message auth（edge token）に委ねる。
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow() //nolint: errcheck
+
+	identityKeys, ok := h.authenticate(ctx, conn)
+	if !ok {
+		return
+	}
+
+	err = wsjson.Write(ctx, conn, mcpsrv.EdgeEnvelope{
+		Type:         mcpsrv.EdgeFrameReady,
+		HeartbeatSec: edgeHeartbeatSec,
+		Origins:      h.gateway.Origins(),
+	})
+	if err != nil {
+		return
+	}
+
+	session := newEdgeConnSession(uuid.NewString(), conn, identityKeys, h.gateway)
+	session.run(ctx)
+}
+
+// authenticate reads the first frame (must arrive within edgeAuthTimeout) and
+// validates it as an auth frame carrying a valid edge token. A token with no
+// identityKey binding (edgeservices.ErrNotPaired) is rejected the same way
+// as an unknown/expired one.
+func (h *EdgeWSHandler) authenticate(
+	ctx context.Context,
+	conn *websocket.Conn,
+) ([]domainedge.IdentityKey, bool) {
+	authCtx, cancel := context.WithTimeout(ctx, edgeAuthTimeout)
+	defer cancel()
+
+	var frame mcpsrv.EdgeEnvelope
+	if err := wsjson.Read(authCtx, conn, &frame); err != nil || frame.Type != mcpsrv.EdgeFrameAuth {
+		_ = conn.Close(closeStatusUnauthorized, "auth required")
+		return nil, false
+	}
+
+	identityKeys, err := h.pairing.Authenticate(ctx, frame.Token)
+	if err != nil {
+		_ = conn.Close(closeStatusUnauthorized, "invalid edge token")
+		return nil, false
+	}
+	return identityKeys, true
+}
+
+// edgeConnSession demultiplexes one physical edge WebSocket connection's
+// envelope frames across its live (origin, appSession) bindings. A connection
+// authenticated with a multi-profile edge token carries every bound
+// identityKey, so the same tab becomes reachable from each of them (see
+// "ペアリングのプロファイル対応" in docs/design/webmcp-reverse-gateway-phase2.ja.md).
+type edgeConnSession struct {
+	connID       string
+	conn         *websocket.Conn
+	identityKeys []domainedge.IdentityKey
+	gateway      *mcpsrv.ReverseGateway
+	sender       mcpsrv.EdgeFrameSender
+
+	mu       sync.Mutex
+	channels map[string]chan json.RawMessage
+}
+
+func newEdgeConnSession(
+	connID string,
+	conn *websocket.Conn,
+	identityKeys []domainedge.IdentityKey,
+	gateway *mcpsrv.ReverseGateway,
+) *edgeConnSession {
+	return &edgeConnSession{
+		connID:       connID,
+		conn:         conn,
+		identityKeys: identityKeys,
+		gateway:      gateway,
+		sender:       &wsFrameSender{conn: conn},
+		channels:     map[string]chan json.RawMessage{},
+	}
+}
+
+func bindingChanKey(origin, appSession string) string {
+	return origin + "|" + appSession
+}
+
+// run reads frames until the connection closes or goes quiet for longer than
+// edgeHeartbeatTimeout, then drops every binding this connection owned.
+func (s *edgeConnSession) run(ctx context.Context) {
+	for {
+		readCtx, cancel := context.WithTimeout(ctx, edgeHeartbeatTimeout)
+		var frame mcpsrv.EdgeEnvelope
+		err := wsjson.Read(readCtx, s.conn, &frame)
+		cancel()
+		if err != nil {
+			break
+		}
+		s.dispatch(ctx, frame)
+	}
+	s.gateway.DropConnection(context.WithoutCancel(ctx), s.connID)
+	s.closeAllChannels()
+}
+
+// closeAllChannels closes and forgets every channel this connection still
+// owns. s is the sole closer of any channel it holds (handleAppUp closes a
+// replaced entry itself, handleAppDown closes on app.down), so this cannot
+// double-close.
+func (s *edgeConnSession) closeAllChannels() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, ch := range s.channels {
+		close(ch)
+		delete(s.channels, key)
+	}
+}
+
+func (s *edgeConnSession) dispatch(ctx context.Context, frame mcpsrv.EdgeEnvelope) {
+	switch frame.Type {
+	case mcpsrv.EdgeFrameAppUp:
+		s.handleAppUp(ctx, frame)
+	case mcpsrv.EdgeFrameAppDown:
+		s.handleAppDown(ctx, frame)
+	case mcpsrv.EdgeFrameMCP:
+		s.routeMCPFrame(frame)
+	case mcpsrv.EdgeFramePing:
+		_ = wsjson.Write(ctx, s.conn, mcpsrv.EdgeEnvelope{Type: mcpsrv.EdgeFramePong})
+	case mcpsrv.EdgeFramePong:
+		// heartbeat の応答。特に処理は無い。
+	case mcpsrv.EdgeFrameAuth, mcpsrv.EdgeFrameReady, mcpsrv.EdgeFrameError:
+		// これらは M → 拡張方向専用のフレーム。拡張から送られてきたら不正入力として扱う。
+		fallthrough
+	default:
+		_ = wsjson.Write(ctx, s.conn, mcpsrv.EdgeEnvelope{
+			Type:    mcpsrv.EdgeFrameError,
+			Message: "unknown frame type: " + string(frame.Type),
+		})
+	}
+}
+
+func (s *edgeConnSession) handleAppUp(ctx context.Context, frame mcpsrv.EdgeEnvelope) {
+	if !s.gateway.IsKnownOrigin(frame.Origin) {
+		_ = wsjson.Write(ctx, s.conn, mcpsrv.EdgeEnvelope{
+			Type:    mcpsrv.EdgeFrameError,
+			Message: "origin not allowed: " + frame.Origin,
+		})
+		return
+	}
+
+	key := bindingChanKey(frame.Origin, frame.AppSession)
+	incoming := make(chan json.RawMessage, 32)
+	s.mu.Lock()
+	// A second app.up for the same (origin, appSession) replaces the
+	// binding; close the entry it displaces so its HandleAppUp goroutine
+	// doesn't leak (see routeMCPFrame/closeAllChannels for the rest of this
+	// channel's ownership contract: s is always the one that closes it).
+	if previous, ok := s.channels[key]; ok {
+		close(previous)
+	}
+	s.channels[key] = incoming
+	s.mu.Unlock()
+
+	// HandleAppUp が initialize/tools-list のために往復通信を行うため、読み取りループを
+	// 塞がないよう非同期に実行する。
+	go func() {
+		err := s.runAppUp(ctx, frame, incoming)
+		if err != nil {
+			slog.ErrorContext(ctx, "edge app.up failed",
+				slog.String("origin", frame.Origin), slog.Any("error", err))
+			_ = wsjson.Write(ctx, s.conn, mcpsrv.EdgeEnvelope{
+				Type:    mcpsrv.EdgeFrameError,
+				Message: err.Error(),
+			})
+			s.mu.Lock()
+			// Only remove this binding's own entry: a later app.up for the
+			// same key may have already replaced (and closed) it.
+			// map から消すと closeAllChannels の対象から外れるので、ここで閉じる。
+			// 閉じないと、HandleAppUp が止められなかった SDK の読み取りゴルーチンが
+			// このチャネルを待ち続けて残る。
+			if current, ok := s.channels[key]; ok && current == incoming {
+				delete(s.channels, key)
+				close(incoming)
+			}
+			s.mu.Unlock()
+		}
+	}()
+}
+
+// runAppUp runs HandleAppUp for one app.up frame and converts a panic into an
+// error. The call runs on its own goroutine, outside middleware.Recover, so
+// without this guard a panic raised while handling one tab's tools/list (an
+// untrusted peer's input) would terminate the whole gateway process.
+func (s *edgeConnSession) runAppUp(
+	ctx context.Context,
+	frame mcpsrv.EdgeEnvelope,
+	incoming <-chan json.RawMessage,
+) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(ctx, "edge app.up panicked",
+				slog.String("origin", frame.Origin), slog.Any("panic", r),
+				slog.String("stack", string(debug.Stack())))
+			err = errors.New("app.up failed: internal error")
+		}
+	}()
+	return s.gateway.HandleAppUp(
+		ctx,
+		s.identityKeys,
+		frame.Origin,
+		frame.AppSession,
+		s.connID,
+		s.sender,
+		incoming,
+	)
+}
+
+func (s *edgeConnSession) handleAppDown(ctx context.Context, frame mcpsrv.EdgeEnvelope) {
+	key := bindingChanKey(frame.Origin, frame.AppSession)
+	s.mu.Lock()
+	if ch, ok := s.channels[key]; ok {
+		delete(s.channels, key)
+		close(ch)
+	}
+	s.mu.Unlock()
+
+	s.gateway.HandleAppDown(ctx, s.identityKeys, frame.Origin, frame.AppSession)
+}
+
+// routeMCPFrame sends under s.mu so it can never race with the close calls in
+// handleAppUp/handleAppDown/closeAllChannels; a full buffer drops the frame
+// rather than blocking the read loop that every dispatch runs on.
+func (s *edgeConnSession) routeMCPFrame(frame mcpsrv.EdgeEnvelope) {
+	key := bindingChanKey(frame.Origin, frame.AppSession)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch, ok := s.channels[key]
+	if !ok {
+		return // 対応する app.up の無い遅延/不正フレームは無視する
+	}
+	select {
+	case ch <- frame.Payload:
+	default:
+		slog.Warn("dropping edge mcp frame: incoming channel is full",
+			slog.String("origin", frame.Origin), slog.String("appSession", frame.AppSession))
+	}
+}
+
+// wsFrameSender adapts a *websocket.Conn to mcpsrv.EdgeFrameSender.
+type wsFrameSender struct {
+	conn *websocket.Conn
+}
+
+func (s *wsFrameSender) SendEdgeFrame(ctx context.Context, frame mcpsrv.EdgeEnvelope) error {
+	return wsjson.Write(ctx, s.conn, frame)
+}
