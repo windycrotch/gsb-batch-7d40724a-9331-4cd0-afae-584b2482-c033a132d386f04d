@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -66,6 +67,9 @@ func main() {
 	var fuckButton *widget.Button
 	var cancelButton *widget.Button
 	var cancelJob context.CancelFunc
+	// runningUI 只在 UI 线程读写。用于杜绝「取消后立即再点 GO」时两个任务
+	// 同时写同一输出目录，也让迟到的进度刷新不再覆盖任务结束后的界面状态。
+	runningUI := false
 
 	swapButton := widget.NewButton("交换", func() {
 		tmp := input.Text
@@ -83,6 +87,7 @@ func main() {
 	selects := []*widget.Select{split, doSel}
 
 	setRunning = func(running bool) {
+		runningUI = running
 		if running {
 			for _, c := range controls {
 				c.Disable()
@@ -118,6 +123,11 @@ func main() {
 	cancelButton.Disable()
 
 	fuckButton = widget.NewButton("GO", func() {
+		// 上一个任务尚未真正退出前（取消只是发出信号），不允许再启动，
+		// 否则两个任务会同时写同一输出目录。
+		if runningUI {
+			return
+		}
 		inPath := strings.TrimSpace(input.Text)
 		outPath := strings.TrimSpace(output.Text)
 		if inPath == "" || outPath == "" {
@@ -145,6 +155,7 @@ func main() {
 		encrypting := doSel.Selected == "加密"
 		key := pass.Text
 		p := &job.Progress{}
+		runID := runSeq.Add(1)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancelJob = cancel
@@ -161,6 +172,10 @@ func main() {
 					jd, jt := p.Jobs()
 					fd, ft := p.File()
 					fyne.Do(func() {
+						// 任务结束后不再刷新，避免进度条停在中间值。
+						if !runningUI || runSeq.Load() != runID {
+							return
+						}
 						if jt > 0 {
 							cur.SetValue(float64(jd) / float64(jt))
 						}
@@ -177,9 +192,16 @@ func main() {
 			defer cancel()
 			err := job.Do(ctx, p, inPath, outPath, encrypting, key, splitBytes)
 			fyne.Do(func() {
+				if runSeq.Load() != runID {
+					return
+				}
 				if err == nil {
 					cur.SetValue(1)
 					curf.SetValue(1)
+				} else {
+					// 取消或失败：进度条回到起点，不停在中间值。
+					cur.SetValue(0)
+					curf.SetValue(0)
 				}
 				setRunning(false)
 				cancelJob = nil
@@ -358,3 +380,6 @@ func (g *colGrid) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 }
 
 var gConfig appcfg.Config
+
+// runSeq 为每次任务分配唯一编号，避免过期任务的回调改写当前界面。
+var runSeq atomic.Int64
