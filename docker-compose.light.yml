@@ -1,0 +1,47 @@
+version: "3.9"
+
+services:
+  postgres:
+    container_name: rattle_postgres
+    image: postgres:16-alpine
+    restart: always
+    env_file:
+      - .env
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "${POSTGRES_PORT_EXTERNAL:-52102}:${POSTGRES_PORT:-5432}"
+    volumes:
+      - ${POSTGRES_VOLUMES:-pgdata-rattle:/var/lib/postgresql/data}
+    labels:
+      rattle.managed: "true" # Used by Rattle log-scanner
+    networks:
+      - rattle-network
+
+  scanner:
+    container_name: rattle_scanner
+    image: ghcr.io/rattle-bot/rattle-scanner:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - logs-rattle:/app/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    labels:
+      rattle.managed: "true" # Used by Rattle log-scanner
+    networks:
+      - rattle-network
+
+volumes:
+  pgdata-rattle:
+  logs-rattle:
+
+networks:
+  rattle-network:
+    driver: bridge
