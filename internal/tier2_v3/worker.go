@@ -2,17 +2,30 @@
 // Manages a singleton Rod browser process and a tab pool.
 // go-rod replaces chromedp entirely. All classifier logic, 4s window,
 // and early-exit are preserved from the original implementation.
+//
+// Concurrency isolation model (see scan.go):
+//
+//   - Each Process call borrows one tab via the tabBroker lease and owns a
+//     private scanSession (candidate buffer + early-exit signal + interception
+//     switch + navigation gate).
+//   - Each scan installs its own Rod HijackRequests router on the borrowed
+//     page and stops it (idempotently) before the lease is released.
+//   - The tab is reset to about:blank before it returns to the pool, so the
+//     next domain on the same tab starts from a clean page state.
+//   - Tab acquisition is cancellation-aware: a cancelled caller gets a
+//     recognizable CDPResult{Cancelled: true} without consuming a tab.
 package tier2_v3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/careerscout/careerscout/internal/capture"
@@ -23,38 +36,151 @@ import (
 	"go.uber.org/zap"
 )
 
-const (
-	// hitWaitTimeout is the maximum time we wait for a job API XHR to fire.
-	// APEX upgrade: 4s window — real XHRs fire within 1–3s of navigation.
-	hitWaitTimeout = 4 * time.Second
-
-	// earlyExitConfidence triggers immediate tab release and result return.
-	earlyExitConfidence = 0.85
-)
-
 // WorkerPool manages a singleton Rod browser and a bounded pool of reusable tabs.
 type WorkerPool struct {
 	classifier *Classifier
 	browser    *rod.Browser
-	tabPool    chan *rod.Page
-	log        *zap.Logger
-	capture    *capture.NetworkCapture
-	db         *pgxpool.Pool
-	runID      string
+
+	// tabPool is the pre-warmed reusable pages channel. It is wrapped by
+	// tabs (rodTabBroker) in production.
+	tabPool chan *rod.Page
+	tabs    tabBroker
+
+	// driverFactory builds the browser driver for an acquired page. It is a
+	// test seam: production leaves it nil and Process uses newRodScanDriver.
+	driverFactory func(page *rod.Page, req scanRequest) scanDriver
+
+	log     *zap.Logger
+	capture *capture.NetworkCapture
+	db      *pgxpool.Pool
+	runID   string
 }
 
 // CDPResult is the output from a single browser-based URL analysis.
 type CDPResult struct {
-	Domain     string
-	RawURL     string
-	CompanyID  string
-	Success    bool
+	Domain    string
+	RawURL    string
+	CompanyID string
+	Success   bool
+	// Cancelled is true when the scan was aborted because the caller's
+	// context was cancelled (not because no API was found). Such results are
+	// not scan failures: callers must not escalate them to Tier 3 or mark
+	// the domain failed.
+	Cancelled  bool
 	APIURL     string
 	HTTPMethod string
 	Headers    map[string]string
 	Body       string
 	Confidence float64
 	Error      string
+}
+
+// IsCancelled reports whether the result is a caller-initiated cancellation.
+func IsCancelled(r CDPResult) bool { return r.Cancelled }
+
+// tabLease is an exclusive borrow of a pooled tab. Release returns the tab
+// to the broker exactly once.
+type tabLease interface {
+	Page() *rod.Page
+	Release()
+}
+
+// tabBroker abstracts tab acquisition so the cancellation/backpressure
+// behaviour can be tested without a real browser or channel of rod pages.
+type tabBroker interface {
+	Acquire(ctx context.Context) (tabLease, error)
+}
+
+// rodTabBroker is the production tab pool backed by a buffered channel of
+// pre-warmed Rod pages.
+type rodTabBroker struct {
+	pool    chan *rod.Page
+	timeout time.Duration
+
+	closeOnce sync.Once
+	closeMu   sync.Mutex
+	closed    bool
+}
+
+// Acquire waits for a free tab. Explicit caller cancellation is reported as
+// ErrScanCancelled (a recognisable, non-escalating cancellation); deadline
+// exhaustion is reported as ErrTabAcquireTimeout (a capacity failure that
+// follows the original timeout → escalate path). If a tab is received in the
+// same instant the context ends, the tab is returned immediately so the pool
+// is never depleted by a cancelled scan.
+func (b *rodTabBroker) Acquire(ctx context.Context) (tabLease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, classifyAcquireCtxErr(err)
+	}
+
+	acquireCtx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+
+	select {
+	case <-ctx.Done():
+		return nil, classifyAcquireCtxErr(ctx.Err())
+	case <-acquireCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, classifyAcquireCtxErr(err)
+		}
+		return nil, ErrTabAcquireTimeout
+	case page := <-b.pool:
+		if err := ctx.Err(); err != nil {
+			// Race between tab delivery and context end: hand the tab back.
+			b.releasePage(page)
+			return nil, classifyAcquireCtxErr(err)
+		}
+		return &rodTabLease{broker: b, page: page}, nil
+	}
+}
+
+// classifyAcquireCtxErr maps a context error onto the scan result class.
+func classifyAcquireCtxErr(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return ErrScanCancelled
+	}
+	// context.DeadlineExceeded (caller deadline shorter than the acquire
+	// window, or the acquire window itself) is a tab-wait timeout failure.
+	return ErrTabAcquireTimeout
+}
+
+// releasePage returns a page to the pool, or closes it if the pool is
+// shutting down. Holding closeMu while sending makes the send safe against
+// Close's channel close.
+func (b *rodTabBroker) releasePage(page *rod.Page) {
+	if page == nil {
+		return
+	}
+	b.closeMu.Lock()
+	defer b.closeMu.Unlock()
+	if b.closed {
+		_ = page.Close()
+		return
+	}
+	b.pool <- page
+}
+
+// closePool marks the broker closed and closes the backing channel exactly
+// once. Callers then range over the channel to close idle pages.
+func (b *rodTabBroker) closePool() {
+	b.closeOnce.Do(func() {
+		b.closeMu.Lock()
+		b.closed = true
+		close(b.pool)
+		b.closeMu.Unlock()
+	})
+}
+
+type rodTabLease struct {
+	broker *rodTabBroker
+	page   *rod.Page
+	once   sync.Once
+}
+
+func (l *rodTabLease) Page() *rod.Page { return l.page }
+
+func (l *rodTabLease) Release() {
+	l.once.Do(func() { l.broker.releasePage(l.page) })
 }
 
 // NewWorkerPool starts a singleton headless Chrome via Rod and pre-warms the tab pool.
@@ -109,7 +235,7 @@ func NewWorkerPool(ctx context.Context, _ int, log *zap.Logger, db *pgxpool.Pool
 		log.Fatal("failed to initialize network capture", zap.Error(err))
 	}
 
-	return &WorkerPool{
+	wp := &WorkerPool{
 		classifier: NewClassifier(),
 		browser:    browser,
 		tabPool:    pool,
@@ -118,6 +244,13 @@ func NewWorkerPool(ctx context.Context, _ int, log *zap.Logger, db *pgxpool.Pool
 		db:         db,
 		runID:      runID,
 	}
+	wp.tabs = &rodTabBroker{pool: pool, timeout: tabAcquireTimeout}
+
+	// ctx is accepted for API symmetry with callers; Rod owns the browser
+	// lifecycle and is closed via Close.
+	_ = ctx
+
+	return wp
 }
 
 func (wp *WorkerPool) recordNearMiss(domain, url, contentType, body string, size int, urlScore, bodyScore, confidence float64) {
@@ -140,63 +273,204 @@ func (wp *WorkerPool) Close() {
 	if wp.capture != nil {
 		_ = wp.capture.Close()
 	}
-	close(wp.tabPool)
-	for page := range wp.tabPool {
-		_ = page.Close()
+	if broker, ok := wp.tabs.(*rodTabBroker); ok {
+		broker.closePool()
+		for page := range broker.pool {
+			_ = page.Close()
+		}
+	} else if wp.tabPool != nil {
+		close(wp.tabPool)
+		for page := range wp.tabPool {
+			_ = page.Close()
+		}
 	}
 	_ = wp.browser.Close()
 }
 
 // Process navigates rawURL in a borrowed tab, intercepts XHR/Fetch calls via
-// rod HijackRequests, and returns the best job API hit within hitWaitTimeout.
+// a scan-private Rod HijackRequests router, and returns the best job API hit
+// within hitWaitTimeout.
+//
+// Each invocation has fully isolated per-scan state (see scanSession). The
+// returned CDPResult carries Cancelled=true when the caller cancels while
+// waiting for a tab (or during the scan); such results are not failures and
+// callers should not escalate them.
 func (wp *WorkerPool) Process(ctx context.Context, rawURL, domain, companyID string) CDPResult {
 	base := CDPResult{Domain: domain, RawURL: rawURL, CompanyID: companyID}
 
 	wp.log.Debug("waiting for browser tab", zap.String("domain", domain))
 	waitStart := time.Now()
 
-	// Borrow a tab from the pool — blocks if all tabs are busy (backpressure).
-	// Separate 60s timeout just for tab acquisition.
-	acquireCtx, acquireCancel := context.WithTimeout(ctx, 60*time.Second)
-	defer acquireCancel()
-
-	var page *rod.Page
-	select {
-	case <-acquireCtx.Done():
-		base.Error = "timeout waiting for browser tab (>60s)"
-		return base
-	case page = <-wp.tabPool:
-		wp.log.Debug("acquired browser tab",
-			zap.String("domain", domain),
-			zap.Duration("wait_time", time.Since(waitStart).Round(time.Millisecond)))
+	broker := wp.tabs
+	if broker == nil {
+		if wp.tabPool == nil {
+			base.Error = "worker pool has no tab broker"
+			return base
+		}
+		broker = &rodTabBroker{pool: wp.tabPool, timeout: tabAcquireTimeout}
 	}
-	defer func() { wp.tabPool <- page }()
 
-	// Scope all page ops to a dedicated 20-second processing context.
-	processCtx, processCancel := context.WithTimeout(ctx, 20*time.Second)
-	defer processCancel()
-	page = page.Context(processCtx)
+	// Borrow a tab — blocks if all tabs are busy (backpressure). Cancellation
+	// is recognised here and never leaves a tab acquired.
+	lease, err := broker.Acquire(ctx)
+	if err != nil {
+		if errors.Is(err, ErrScanCancelled) {
+			wp.log.Info("scan cancelled before acquiring tab", zap.String("domain", domain))
+			base.Cancelled = true
+			if ctx.Err() != nil {
+				base.Error = fmt.Sprintf("scan cancelled while waiting for browser tab: %v", ctx.Err())
+			} else {
+				base.Error = ErrScanCancelled.Error()
+			}
+			return base
+		}
+		// ErrTabAcquireTimeout (or any broker acquisition failure): keep the
+		// historical failure message so callers' escalation logic is unchanged.
+		base.Error = err.Error()
+		return base
+	}
+	defer lease.Release()
 
-	// Reset to blank before reuse.
-	_ = page.Navigate("about:blank")
+	wp.log.Debug("acquired browser tab",
+		zap.String("domain", domain),
+		zap.Duration("wait_time", time.Since(waitStart).Round(time.Millisecond)))
 
-	// Suppress webdriver detection via JS eval before navigation.
-	_, _ = page.Eval(suppressJS)
+	page := lease.Page()
 
-	hitCh := make(chan *NetworkHit, 20)
-	earlyExitCh := make(chan struct{})
-	var earlyExitOnce bool
-	var hitFound int32 // atomic: set to 1 after first hit to stop intercepting
+	// Scope all page ops to a dedicated processing context derived from the
+	// caller's context (historical 20s bound).
+	pageCtx, pageCancel := context.WithTimeout(ctx, scanProcessingTimeout)
+	defer pageCancel()
 
-	// The rod hijack router intercepts every network request.
-	// We handle blocking and XHR/Fetch scoring inside one handler.
-	router := page.HijackRequests()
+	req := scanRequest{RawURL: rawURL, Domain: domain, CompanyID: companyID}
 
-	// Single catch-all hijack handler. Resource type and URL blocking are
-	// done inside the handler to work with rod's 2-arg MustAdd API.
-	err := router.Add("*", "", func(h *rod.Hijack) {
-		// If a hit was already found, skip all further interception.
-		if atomic.LoadInt32(&hitFound) == 1 {
+	// Fresh, private session for this scan: its buffer, early-exit signal,
+	// interception switch and navigation gate are all independent of every
+	// other concurrent or previous scan.
+	sess := newScanSession(domain, scanDeps{
+		Classifier:    wp.classifier,
+		Logger:        wp.log,
+		MinConfidence: scanMinConfidence(),
+		Capture:       wp.capture,
+		RecordNearMiss: func(d, u, ct, body string, size int, urlScore, bodyScore, confidence float64) {
+			// Preserve the historical fire-and-forget near-miss write.
+			go wp.recordNearMiss(d, u, ct, body, size, urlScore, bodyScore, confidence)
+		},
+	})
+
+	factory := wp.driverFactory
+	if factory == nil {
+		factory = func(p *rod.Page, _ scanRequest) scanDriver {
+			return newRodScanDriver(wp, p, pageCtx)
+		}
+	}
+	driver := factory(page, req)
+
+	result := runScan(ctx, pageCtx, req, sess, driver, wp.log)
+
+	// Clean this scan's interception routes and page state BEFORE the lease
+	// is released. runScan's deferred stop already removed the router;
+	// ResetPage additionally returns the tab to about:blank so repeated
+	// scans of the same domain (or a different one) start from identical,
+	// domain-free page conditions.
+	driver.ResetPage()
+
+	return result
+}
+
+// rodScanDriver adapts a borrowed Rod page + its HijackRequests router to the
+// framework-neutral scanDriver interface. One driver (and therefore one
+// router) exists per Process call.
+type rodScanDriver struct {
+	wp     *WorkerPool
+	page   *rod.Page
+	router *rod.HijackRouter
+
+	stopOnce sync.Once
+}
+
+func newRodScanDriver(wp *WorkerPool, page *rod.Page, pageCtx context.Context) *rodScanDriver {
+	return &rodScanDriver{
+		wp:   wp,
+		page: page.Context(pageCtx),
+	}
+}
+
+// Prepare resets to blank and suppresses webdriver detection. Errors are
+// best-effort (the historical code ignored both).
+func (d *rodScanDriver) Prepare(_ context.Context) error {
+	_ = d.page.Navigate("about:blank")
+	_, _ = d.page.Eval(suppressJS)
+	return nil
+}
+
+// ArmInterception creates the scan-private catch-all router and wires its
+// handler to the session. The returned stop is idempotent.
+func (d *rodScanDriver) ArmInterception(_ context.Context, sess *scanSession) (func(), error) {
+	router := d.page.HijackRequests()
+	d.router = router
+
+	err := router.Add("*", "", d.handleHijack(sess))
+	if err != nil {
+		_ = router.Stop()
+		return nil, fmt.Errorf("hijack setup failed: %w", err)
+	}
+
+	go router.Run()
+
+	stop := func() {
+		d.stopOnce.Do(func() {
+			if stopErr := router.Stop(); stopErr != nil {
+				d.wp.log.Debug("hijack router stop error", zap.Error(stopErr))
+			}
+		})
+	}
+	return stop, nil
+}
+
+// StartNavigation opens the session's navigation gate and navigates. The
+// gate is opened before the Navigate call so requests initiated by this
+// navigation are the only ones counted.
+func (d *rodScanDriver) StartNavigation(_ context.Context, rawURL string, sess *scanSession) <-chan error {
+	navErrCh := make(chan error, 1)
+	sess.MarkNavigationStart()
+	go func() {
+		navErrCh <- d.page.Navigate(rawURL)
+	}()
+	return navErrCh
+}
+
+func (d *rodScanDriver) StopLoading(_ context.Context) error {
+	return d.page.StopLoading()
+}
+
+// ResetPage stops any remaining interception route and resets the page to
+// about:blank using a detached short-timeout context so cleanup still runs
+// when the scan's context was cancelled.
+func (d *rodScanDriver) ResetPage() {
+	if d.router != nil {
+		d.stopOnce.Do(func() {
+			if stopErr := d.router.Stop(); stopErr != nil {
+				d.wp.log.Debug("hijack router stop during reset error", zap.Error(stopErr))
+			}
+		})
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), resetPageTimeout)
+	defer cancel()
+	cleanPage := d.page.Context(cleanupCtx)
+	_ = cleanPage.StopLoading()
+	_ = cleanPage.Navigate("about:blank")
+}
+
+// handleHijack builds the Rod hijack handler for one scan session. It maps
+// Rod requests into ScanEvent and applies the session's verdict to the
+// paused CDP request.
+func (d *rodScanDriver) handleHijack(sess *scanSession) func(*rod.Hijack) {
+	return func(h *rod.Hijack) {
+		// Per-scan interception switch: once this scan has early-exited or
+		// finished, every further request continues without scoring.
+		if !sess.InterceptionActive() {
 			h.ContinueRequest(&proto.FetchContinueRequest{})
 			return
 		}
@@ -224,266 +498,66 @@ func (wp *WorkerPool) Process(ctx context.Context, rawURL, domain, companyID str
 			return
 		}
 
-		// Score the XHR/Fetch request.
-		wp.handleHijack(h, domain, hitCh, earlyExitCh, &earlyExitOnce, &hitFound)
-	})
-	if err != nil {
-		base.Error = fmt.Sprintf("hijack setup failed: %v", err)
-		return base
-	}
-
-	go router.Run()
-	defer router.Stop()
-
-	// Navigation — non-blocking.
-	navErrCh := make(chan error, 1)
-	go func() {
-		navErrCh <- page.Navigate(rawURL)
-	}()
-
-	hitTimer := time.NewTimer(hitWaitTimeout)
-	defer hitTimer.Stop()
-
-	select {
-	case <-earlyExitCh:
-		_ = page.StopLoading()
-		if hit := pickBest(hitCh); hit != nil {
-			wp.log.Info("discovered (early-exit)",
-				zap.String("domain", domain),
-				zap.String("url", hit.URL),
-				zap.Float64("conf", hit.Confidence),
-			)
-			base.Success = true
-			base.APIURL = hit.URL
-			base.HTTPMethod = hit.Method
-			base.Headers = hit.Headers
-			base.Body = hit.PostData
-			base.Confidence = hit.Confidence
-			return base
+		// Transparently load the response to access the body for Stage 2
+		// scoring (the historical behaviour).
+		if err := h.LoadResponse(http.DefaultClient, true); err != nil {
+			// Network error fetching the resource: return without a CDP
+			// decision; Rod fulfills with its default payload, as before.
+			return
 		}
-		base.Error = "early-exit triggered but no candidate in buffer"
-		return base
 
-	case <-hitTimer.C:
-		if hit := pickBest(hitCh); hit != nil {
-			wp.log.Info("discovered (drained)",
-				zap.String("domain", domain),
-				zap.String("url", hit.URL),
-				zap.Float64("conf", hit.Confidence),
-			)
-			base.Success = true
-			base.APIURL = hit.URL
-			base.HTTPMethod = hit.Method
-			base.Headers = hit.Headers
-			base.Body = hit.PostData
-			base.Confidence = hit.Confidence
-			return base
-		}
-		base.Error = "no job API detected"
-		return base
+		respBodyStr := h.Response.Body()
+		respBodyBytes := []byte(respBodyStr)
 
-	case navErr := <-navErrCh:
-		if navErr != nil {
-			if hit := pickBest(hitCh); hit != nil {
-				base.Success = true
-				base.APIURL = hit.URL
-				base.HTTPMethod = hit.Method
-				base.Headers = hit.Headers
-				base.Body = hit.PostData
-				base.Confidence = hit.Confidence
-				return base
-			}
-			select {
-			case <-hitTimer.C:
-				if hit := pickBest(hitCh); hit != nil {
-					base.Success = true
-					base.APIURL = hit.URL
-					base.HTTPMethod = hit.Method
-					base.Headers = hit.Headers
-					base.Body = hit.PostData
-					base.Confidence = hit.Confidence
-					return base
+		var contentType string
+		var respHeaders map[string]string
+		if payload := h.Response.Payload(); payload != nil {
+			respHeaders = make(map[string]string, len(payload.ResponseHeaders))
+			for _, hdr := range payload.ResponseHeaders {
+				respHeaders[hdr.Name] = hdr.Value
+				if strings.ToLower(hdr.Name) == "content-type" {
+					contentType = hdr.Value
 				}
-				base.Error = fmt.Sprintf("nav error: %v", navErr)
-				return base
-			case <-ctx.Done():
-				base.Error = "timeout"
-				return base
 			}
 		}
-		// Navigation succeeded — wait for hitTimer.
-		select {
-		case <-hitTimer.C:
-			if hit := pickBest(hitCh); hit != nil {
-				wp.log.Info("discovered (post-nav)",
-					zap.String("domain", domain),
-					zap.String("url", hit.URL),
-					zap.Float64("conf", hit.Confidence),
-				)
-				base.Success = true
-				base.APIURL = hit.URL
-				base.HTTPMethod = hit.Method
-				base.Headers = hit.Headers
-				base.Body = hit.PostData
-				base.Confidence = hit.Confidence
-				return base
-			}
-			base.Error = "page loaded, no job API found"
-			return base
-		case <-ctx.Done():
-			base.Error = "timeout"
-			return base
+
+		reqHeaders := make(map[string]string)
+		for k, v := range h.Request.Headers() {
+			reqHeaders[k] = fmt.Sprint(v)
 		}
 
-	case <-ctx.Done():
-		base.Error = "process timeout (45s)"
-		return base
-	}
-}
-
-// handleHijack scores a hijacked XHR or Fetch request and sends high-quality
-// hits to hitCh. It also handles capturing all intercepted traffic for analysis.
-func (wp *WorkerPool) handleHijack(h *rod.Hijack, domain string, hitCh chan *NetworkHit, earlyExitCh chan struct{}, once *bool, hitFound *int32) {
-	reqURL := h.Request.URL().String()
-
-	// URL-based blocking for analytics even for XHR/Fetch.
-	if ShouldBlockURL(reqURL) {
-		h.ContinueRequest(&proto.FetchContinueRequest{})
-		return
-	}
-
-	rawHeaders := h.Request.Headers()
-	headers := make(map[string]string, len(rawHeaders))
-	for k, v := range rawHeaders {
-		headers[k] = fmt.Sprint(v)
-	}
-
-	reqBody := h.Request.Body()
-
-	// Transparently load the response to access the body for Stage 2 scoring
-	// We need response headers/size for Path A too.
-	err := h.LoadResponse(http.DefaultClient, true)
-	if err != nil {
-		return // Network error fetching resource, abort processing this intercepted request
-	}
-
-	respBodyStr := h.Response.Body()
-	respBodyBytes := []byte(respBodyStr)
-	respSize := len(respBodyBytes)
-
-	// Extract Content-Type for Path A
-	var respContentType string
-	respHeadersPayload := h.Response.Payload().ResponseHeaders
-	for _, hdr := range respHeadersPayload {
-		if strings.ToLower(hdr.Name) == "content-type" {
-			respContentType = hdr.Value
-			break
+		ev := ScanEvent{
+			URL:             reqURL,
+			Method:          h.Request.Method(),
+			ResourceType:    reqType,
+			ContentType:     contentType,
+			StatusCode:      h.Response.Payload().ResponseCode,
+			ResponseBody:    respBodyBytes,
+			RequestHeaders:  reqHeaders,
+			ResponseHeaders: respHeaders,
+			PostData:        h.Request.Body(),
 		}
-	}
 
-	// Block HTML responses — job APIs always return JSON, never HTML.
-	if ShouldBlockContentType(respContentType) {
-		return
-	}
-
-	// Early exit: if the URL is on the response blocklist, skip scoring entirely.
-	// This prevents cookielaw.org, statuspage.io, etc. from ever reaching the database.
-	if isBlockedResponseURL(reqURL) {
-		return
-	}
-
-	// Calculate independent path scores
-	urlConf := ScoreURLPath(reqURL, h.Request.Method(), respContentType, respSize)
-	bodyConf, _ := wp.classifier.ScoreResponseBody(reqURL, respBodyBytes)
-
-	// Calculate final combination using classifier logic
-	conf := wp.classifier.CalculateFinalConfidence(urlConf, bodyConf, reqURL)
-
-	minConfStr := os.Getenv("MIN_CONFIDENCE")
-	minConf := 0.60
-	if minConfStr != "" {
-		if val, err := strconv.ParseFloat(minConfStr, 64); err == nil {
-			minConf = val
+		outcome := sess.HandleEvent(ev)
+		switch outcome.Action {
+		case EventAbort:
+			_ = h.Response.Fail(proto.NetworkErrorReasonAborted)
+		case EventContinue:
+			h.ContinueRequest(&proto.FetchContinueRequest{})
+		case EventFulfill:
+			// No CDP decision here: Rod's router dispatch fulfills
+			// h.Response.payload with the transparently loaded response.
 		}
-	}
-
-	// Always record to the capture file for post-scan analytics
-	entry := capture.CaptureEntry{
-		Timestamp:       time.Now(),
-		Domain:          domain,
-		URL:             reqURL,
-		Method:          h.Request.Method(),
-		RequestHeaders:  headers,
-		ResponseStatus:  h.Response.Payload().ResponseCode,
-		ClassifierScore: urlConf,
-		BodyScore:       bodyConf,
-		WasHit:          conf >= minConf,
-	}
-
-	// Response headers
-	respHeaders := h.Response.Payload().ResponseHeaders
-	if respHeaders != nil {
-		rh := make(map[string]string)
-		for _, h := range respHeaders {
-			rh[h.Name] = h.Value
-		}
-		entry.ResponseHeaders = rh
-	}
-
-	// Preview body
-	if len(respBodyBytes) > 2048 {
-		entry.ResponseBodyPreview = string(respBodyBytes[:2048])
-	} else {
-		entry.ResponseBodyPreview = respBodyStr
-	}
-
-	// WasHit is based on the blended confidence vs MIN_CONFIDENCE threshold
-	finalHit := conf >= minConf
-	entry.WasHit = finalHit
-
-	if conf < minConf && (urlConf >= 0.35 || bodyConf >= 0.35) {
-		// Store near-miss for later review
-		go wp.recordNearMiss(domain, reqURL, respContentType, respBodyStr, respSize, urlConf, bodyConf, conf)
-	}
-
-	if wp.capture != nil {
-		_ = wp.capture.Record(entry)
-	}
-
-	// If it doesn't meet the MIN_CONFIDENCE threshold, stop processing
-	if !finalHit {
-		return
-	}
-
-	hit := &NetworkHit{
-		URL:        reqURL,
-		Method:     h.Request.Method(),
-		Headers:    headers,
-		PostData:   reqBody,
-		Confidence: conf,
-	}
-
-	wp.log.Info("interceptor: candidate",
-		zap.String("domain", domain),
-		zap.String("url", reqURL),
-		zap.Float64("url_conf", urlConf),
-		zap.Float64("body_conf", bodyConf),
-		zap.Float64("conf", conf),
-	)
-
-	select {
-	case hitCh <- hit:
-	default:
-	}
-
-	if conf >= earlyExitConfidence && !*once {
-		*once = true
-		atomic.StoreInt32(hitFound, 1)
-		close(earlyExitCh)
 	}
 }
 
 // pickBest drains hitCh and returns the candidate with the highest confidence.
+//
+// Deprecated: the scan state machine now keeps candidates in
+// scanSession.Buffer() (a mutex-protected slice) and selects via
+// scanSession.BestCandidate, which never drops candidates and does not depend
+// on draining a channel at exit. This helper is retained for compatibility
+// with the original worker internals and their tests.
 func pickBest(hitCh chan *NetworkHit) *NetworkHit {
 	var best *NetworkHit
 	for {

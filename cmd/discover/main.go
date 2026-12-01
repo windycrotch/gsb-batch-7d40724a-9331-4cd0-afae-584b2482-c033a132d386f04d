@@ -419,6 +419,21 @@ func main() {
 				gov.Record(co.Domain)
 				f.CheckIn() // Done processing
 
+				if result.Cancelled {
+					// Caller-initiated cancellation (shutdown signal, or a
+					// cancel while waiting for a tab). Process already
+					// released the tab lease and cleaned the scan's routes.
+					// This is not a scan failure: do not record a miss, mark
+					// the domain failed, or escalate to the next tier, and
+					// never let one cancelled scan affect other workers.
+					log.Info("tier2 scan cancelled; skipping result handling",
+						zap.String("domain", co.Domain),
+						zap.String("error", result.Error),
+						zap.Duration("elapsed", elapsed),
+					)
+					continue
+				}
+
 				if result.Success {
 					fb.RecordHit(co.Domain)
 					if result.Confidence >= minConf {

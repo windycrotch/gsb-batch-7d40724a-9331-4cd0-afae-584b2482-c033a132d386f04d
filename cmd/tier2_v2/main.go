@@ -108,6 +108,17 @@ func main() {
 }
 
 func handleResult(ctx context.Context, companyID, domain string, result tier2_v3.CDPResult, dbClient *db.Client, producer *queue.Producer, log *zap.Logger) error {
+	// Caller cancellation is not a scan failure: do not mark failed or
+	// escalate to Tier 3. The tab lease and interception routes were already
+	// cleaned up inside Process.
+	if result.Cancelled {
+		log.Info("tier2 scan cancelled; skipping failure escalation",
+			zap.String("domain", result.Domain),
+			zap.String("error", result.Error),
+		)
+		return nil
+	}
+
 	if result.Success {
 		if err := dbClient.MarkDiscovered(ctx, companyID, domain, db.TierTwo, result.APIURL, result.HTTPMethod, result.Body, result.Confidence); err != nil {
 			return fmt.Errorf("mark discovered: %w", err)
