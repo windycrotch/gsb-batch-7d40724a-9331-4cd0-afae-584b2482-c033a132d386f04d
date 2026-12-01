@@ -1,0 +1,39 @@
+# product metadata
+name: microcloud-cluster-manager
+version: "0.10"
+summary: Canonical MicroCloud Cluster Manager
+description: |
+  The Canonical MicroCloud Cluster Manager is a tool that allows you to manage multiple MicroClouds from a single interface.
+  It provides a REST API for managing MicroClouds, and a web interface for interacting with the API.
+license: AGPL-3.0
+
+# build metadata
+base: ubuntu@24.04
+platforms:
+  amd64:
+
+services:
+  mcm-management-api:
+    override: replace
+    command: /usr/bin/microcloud-cluster-manager
+    startup: enabled
+
+parts:
+  deps:
+    plugin: nil
+    stage-packages:
+      - ca-certificates
+      - protobuf-compiler
+
+  app-build:
+    plugin: go
+    source: .
+    source-type: local
+    build-snaps:
+      - go/1.27/stable # for go build
+      - node/22/stable # for ui assets
+    build-packages:
+      - make
+    override-build: |
+      make build
+      install -D -m755 ./cmd/app ${CRAFT_PART_INSTALL}/usr/bin/microcloud-cluster-manager

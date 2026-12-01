@@ -1,0 +1,10 @@
+ui/
+tests/
+test/
+.github/
+.vscode/
+*.md
+makefile
+*.yaml
+.dockerignore
+.gitignore

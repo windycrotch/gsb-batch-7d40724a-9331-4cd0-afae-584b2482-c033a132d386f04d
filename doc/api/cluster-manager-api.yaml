@@ -1,0 +1,2100 @@
+openapi: 3.0.3
+info:
+  title: MicroCloud Cluster Manager Management API
+  version: 1.0.0
+  description: The MicroCloud Cluster Manager Management API provides endpoints to communicate with the Cluster Manager backend.
+  license:
+    name: AGPL-3.0-only
+    url: https://www.gnu.org/licenses/agpl-3.0.en.html
+  contact:
+    name: MicroCloud Cluster Manager
+    url: https://github.com/canonical/microcloud-cluster-manager
+tags:
+  - name: General
+    description: API root, status and configuration.
+  - name: Remote clusters
+    description: Manage registered remote clusters.
+  - name: Join tokens
+    description: Manage remote cluster join tokens.
+  - name: Auth groups
+    description: Auth groups of a remote cluster.
+  - name: Auth identities
+    description: Auth identities of a remote cluster.
+  - name: Cluster links
+    description: Manage the cluster links of a remote cluster.
+  - name: Replicators
+    description: Manage the replicators of a remote cluster.
+  - name: Projects
+    description: Manage the projects of a remote cluster.
+  - name: Operations
+    description: Background operations of a remote cluster.
+paths:
+  /1.0:
+    get:
+      summary: Reports user information from the request
+      tags:
+        - General
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: User metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseAPIRoot"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseAPIRoot"
+        "500":
+          description: Failed to retrieve user information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+  /1.0/status:
+    get:
+      summary: Readiness and liveness status
+      tags:
+        - General
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseEmpty"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseEmpty"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+  /1.0/configuration:
+    get:
+      summary: Get management API configuration
+      tags:
+        - General
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Configuration metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseConfiguration"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseConfiguration"
+  /1.0/remote-cluster:
+    get:
+      summary: List remote clusters
+      tags:
+        - Remote clusters
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Remote clusters metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseRemoteClusters"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseRemoteClusters"
+        "500":
+          description: Failed to retrieve remote clusters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+  /1.0/remote-cluster/{remoteClusterName}:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    get:
+      summary: Get a remote cluster by name
+      tags:
+        - Remote clusters
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Remote cluster metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseRemoteCluster"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseRemoteCluster"
+        "404":
+          description: Remote cluster not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorNotFound"
+        "500":
+          description: Failed to retrieve remote cluster
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+    delete:
+      summary: Delete a remote cluster
+      tags:
+        - Remote clusters
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Empty response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseEmpty"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseEmpty"
+        "404":
+          description: Remote cluster not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorNotFound"
+        "500":
+          description: Failed to delete remote cluster
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+    patch:
+      summary: Update a remote cluster
+      tags:
+        - Remote clusters
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteClusterPatch"
+            examples:
+              patch:
+                $ref: "#/components/examples/RemoteClusterPatch"
+      responses:
+        "200":
+          description: Empty response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseEmpty"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseEmpty"
+        "400":
+          description: Invalid payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorBadRequest"
+        "404":
+          description: Remote cluster not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorNotFound"
+        "500":
+          description: Failed to patch remote cluster
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+  /1.0/remote-cluster-join-token:
+    get:
+      summary: List remote cluster join tokens
+      tags:
+        - Join tokens
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Remote cluster tokens metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseRemoteClusterTokens"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseRemoteClusterTokens"
+        "500":
+          description: Failed to retrieve remote cluster join tokens
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+    post:
+      summary: Create a remote cluster join token
+      tags:
+        - Join tokens
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteClusterTokenPost"
+            examples:
+              create:
+                $ref: "#/components/examples/RemoteClusterTokenPost"
+      responses:
+        "200":
+          description: Created token metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseRemoteClusterTokenPostResponse"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseRemoteClusterTokenPostResponse"
+        "400":
+          description: Invalid payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorBadRequest"
+        "409":
+          description: A join token for the specified cluster already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorConflict"
+        "500":
+          description: Failed to create remote cluster join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+  /1.0/remote-cluster-join-token/{remoteClusterName}:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    delete:
+      summary: Delete a remote cluster join token
+      tags:
+        - Join tokens
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Empty response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResponseEmpty"
+              examples:
+                success:
+                  $ref: "#/components/examples/ResponseEmpty"
+        "404":
+          description: Remote cluster token not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorNotFound"
+        "500":
+          description: Failed to delete remote cluster join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+              examples:
+                error:
+                  $ref: "#/components/examples/ResponseErrorInternal"
+  /1.0/remote-cluster/{remoteClusterName}/info:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    get:
+      summary: Get the LXD server information of a remote cluster
+      description: Forwards GET /1.0 to the remote cluster and returns its response unchanged. The metadata includes server information such as environment.certificate_fingerprint.
+      tags:
+        - Remote clusters
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/auth-groups:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    get:
+      summary: List the auth groups of a remote cluster
+      tags:
+        - Auth groups
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/cluster-links:
+    get:
+      summary: List cluster links
+      tags:
+        - Cluster links
+      description: Lists the cluster links of one managed cluster, or of all managed clusters with an active tunnel. Provide exactly one scope parameter once, either a non-empty `cluster` or `all-clusters` with an accepted true value. Target clusters are resolved against all managed clusters. Both scopes use the same response shape and report failed tunnel queries in errors. The fleet-wide list omits clusters it does not query.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ClusterLinkCluster"
+        - $ref: "#/components/parameters/AllClusters"
+      responses:
+        "200":
+          description: Cluster links with their source and target clusters
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/ClusterLinkList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    post:
+      summary: Create a cluster link
+      tags:
+        - Cluster links
+      description: Creates the link on the source cluster and, for bidirectional and unidirectional links, on the target cluster.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SourceCluster"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteClusterLinkPost"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "202":
+          $ref: "#/components/responses/LXDAsync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/cluster-links/{clusterLinkName}:
+    parameters:
+      - $ref: "#/components/parameters/ClusterLinkName"
+      - $ref: "#/components/parameters/SourceCluster"
+    get:
+      summary: Get a cluster link
+      tags:
+        - Cluster links
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Cluster link of the remote cluster
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/ClusterLink"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    put:
+      summary: Update a cluster link
+      tags:
+        - Cluster links
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClusterLinkPut"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    delete:
+      summary: Delete a cluster link
+      tags:
+        - Cluster links
+      description: With cleanupTarget=true the reverse link (bidirectional) or TLS identity (unidirectional) is removed first. A confirmed absent reverse link or identity counts as successful cleanup. If the target cluster or reverse link cannot be identified, the source link is kept. The default deletes only the source link.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CleanupTarget"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The source link is in use, the target cluster cannot be identified, or a reverse link cannot be ruled out because UUID information is missing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/cluster-links/{clusterLinkName}/state:
+    parameters:
+      - $ref: "#/components/parameters/SourceCluster"
+      - $ref: "#/components/parameters/ClusterLinkName"
+    get:
+      summary: Get the state of a cluster link
+      description: Returns the state of cluster members on the linked cluster.
+      tags:
+        - Cluster links
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Cluster link state
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/ClusterLinkState"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/replicators:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    get:
+      summary: List the replicators of a remote cluster
+      parameters:
+        - $ref: "#/components/parameters/ReplicatorProject"
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Replicators of the remote cluster
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Replicator"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    post:
+      summary: Create a replicator on a remote cluster
+      parameters:
+        - $ref: "#/components/parameters/ReplicatorProjectRequired"
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplicatorsPost"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/replicators/{replicatorName}:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+      - $ref: "#/components/parameters/ReplicatorName"
+      - $ref: "#/components/parameters/ReplicatorProjectRequired"
+    get:
+      summary: Get a replicator
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Replicator
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/Replicator"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    put:
+      summary: Update a replicator
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplicatorPut"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    delete:
+      summary: Delete a replicator
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/replicators/{replicatorName}/state:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+      - $ref: "#/components/parameters/ReplicatorName"
+      - $ref: "#/components/parameters/ReplicatorProjectRequired"
+    get:
+      summary: Get the state of a replicator
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Replicator state
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/ReplicatorState"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    put:
+      summary: Change the state of a replicator
+      tags:
+        - Replicators
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplicatorStatePut"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "202":
+          $ref: "#/components/responses/LXDAsync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/projects:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    get:
+      summary: List the projects of a remote cluster
+      tags:
+        - Projects
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Projects of the remote cluster
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Project"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    post:
+      summary: Create a project on a remote cluster
+      tags:
+        - Projects
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectsPost"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/projects/{projectName}:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+      - $ref: "#/components/parameters/ProjectName"
+    get:
+      summary: Get a project
+      tags:
+        - Projects
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Project
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/Project"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    put:
+      summary: Update a project
+      tags:
+        - Projects
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectPut"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/projects/{projectName}/state:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+      - $ref: "#/components/parameters/ProjectName"
+    get:
+      summary: Get the state of a project
+      tags:
+        - Projects
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Project state
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/ProjectState"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+    put:
+      summary: Change the state of a project
+      parameters:
+        - $ref: "#/components/parameters/Force"
+      tags:
+        - Projects
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectStatePut"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "202":
+          $ref: "#/components/responses/LXDAsync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/operations/{operationID}:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+      - $ref: "#/components/parameters/OperationID"
+    get:
+      summary: Get a background operation of a remote cluster
+      tags:
+        - Operations
+      security:
+        - bearerAuth: []
+      responses:
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "200":
+          description: Operation
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Response"
+                  - type: object
+                    properties:
+                      metadata:
+                        $ref: "#/components/schemas/Operation"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/auth/identities:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+    get:
+      summary: List the auth identities of a remote cluster
+      tags:
+        - Auth identities
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+  /1.0/remote-cluster/{remoteClusterName}/auth/identities/tls/{identityId}:
+    parameters:
+      - $ref: "#/components/parameters/RemoteClusterName"
+      - $ref: "#/components/parameters/IdentityID"
+    put:
+      summary: Update a TLS cluster-link identity on a remote cluster
+      description: Updates the groups and TLS certificate of an existing cluster-link identity. Only cluster-link identities can be updated. The update is forwarded to the remote LXD API.
+      tags:
+        - Auth identities
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IdentityPut"
+      responses:
+        "200":
+          $ref: "#/components/responses/LXDSync"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: The identity is not a cluster-link identity, or the request was rejected because of insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Response"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    RemoteClusterName:
+      name: remoteClusterName
+      in: path
+      required: true
+      schema:
+        type: string
+    IdentityID:
+      name: identityId
+      in: path
+      required: true
+      description: Identifier of the TLS identity on the remote cluster.
+      schema:
+        type: string
+    ClusterLinkName:
+      name: clusterLinkName
+      in: path
+      required: true
+      schema:
+        type: string
+    ClusterLinkCluster:
+      name: cluster
+      in: query
+      required: false
+      description: Name of the managed cluster whose cluster links are listed. Cannot be combined with all-clusters.
+      schema:
+        type: string
+    AllClusters:
+      name: all-clusters
+      in: query
+      required: false
+      description: List the cluster links of all managed clusters with an active tunnel. Accepted values are `true`, `True`, `TRUE`, `t`, `T`, and `1`. Cannot be combined with `cluster`.
+      schema:
+        type: boolean
+    SourceCluster:
+      name: cluster
+      in: query
+      required: true
+      description: Name of the managed cluster the cluster link is defined on.
+      schema:
+        type: string
+    ReplicatorName:
+      name: replicatorName
+      in: path
+      required: true
+      schema:
+        type: string
+    ProjectName:
+      name: projectName
+      in: path
+      required: true
+      schema:
+        type: string
+    OperationID:
+      name: operationID
+      in: path
+      required: true
+      schema:
+        type: string
+    CleanupTarget:
+      name: cleanupTarget
+      in: query
+      required: false
+      description: Clean up the reverse link for a bidirectional link or the TLS identity for a unidirectional link.
+      schema:
+        type: boolean
+    ReplicatorProject:
+      name: project
+      in: query
+      required: false
+      description: Project the replicator belongs to.
+      schema:
+        type: string
+    ReplicatorProjectRequired:
+      name: project
+      in: query
+      required: true
+      description: Project the replicator belongs to.
+      schema:
+        type: string
+    Force:
+      name: force
+      in: query
+      required: false
+      description: Force the operation.
+      schema:
+        type: boolean
+  responses:
+    LXDSync:
+      description: Response of the LXD API of the remote cluster, returned as is.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+    LXDAsync:
+      description: Background operation started on the remote cluster. The operation can be polled using the operations endpoint.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+    BadRequest:
+      description: Invalid request, or the remote cluster does not have an active tunnel
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+          examples:
+            error:
+              $ref: "#/components/examples/ResponseErrorBadRequest"
+    NotFound:
+      description: Remote cluster or resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+          examples:
+            error:
+              $ref: "#/components/examples/ResponseErrorNotFound"
+    Forbidden:
+      description: The remote cluster rejected the request because of insufficient permissions
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+    InternalError:
+      description: Failed to process the request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+          examples:
+            error:
+              $ref: "#/components/examples/ResponseErrorInternal"
+    BadGateway:
+      description: The remote cluster is unreachable through its tunnel, or returned an invalid response
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Response"
+          examples:
+            error:
+              $ref: "#/components/examples/ResponseErrorBadGateway"
+  schemas:
+    IdentityPut:
+      type: object
+      description: LXD identity update payload. The request body must be a non-null JSON object.
+      properties:
+        groups:
+          type: array
+          description: Auth groups assigned to the identity.
+          items:
+            type: string
+        tls_certificate:
+          type: string
+          description: PEM-encoded X.509 certificate of the TLS identity.
+    ClusterLink:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        type:
+          type: string
+          enum: [bidirectional, unidirectional, public]
+        config:
+          type: object
+          additionalProperties:
+            type: string
+        used_by:
+          type: array
+          items:
+            type: string
+    ResolvedClusterLink:
+      type: object
+      properties:
+        link:
+          $ref: "#/components/schemas/ClusterLink"
+        source_cluster:
+          type: string
+          description: Managed cluster the link is defined on.
+        target_cluster:
+          type: string
+          nullable: true
+          description: Managed cluster the link points at, or null when it does not point at a managed cluster.
+    ClusterLinkError:
+      type: object
+      properties:
+        cluster:
+          type: string
+        error:
+          type: string
+    ClusterLinkList:
+      type: object
+      required: [cluster_links, errors]
+      properties:
+        cluster_links:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResolvedClusterLink"
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClusterLinkError"
+    ClusterLinkState:
+      type: object
+      properties:
+        cluster_link_members:
+          type: array
+          description: State of cluster members on the linked cluster.
+          items:
+            $ref: "#/components/schemas/ClusterLinkMemberState"
+    ClusterLinkMemberState:
+      type: object
+      properties:
+        server_name:
+          type: string
+          description: Name of the cluster member.
+          example: lxd01
+        address:
+          type: string
+          description: Address at which the cluster member can be reached.
+          example: "10.0.0.1:8443"
+        status:
+          type: string
+          description: Status of the cluster member.
+          example: Active
+    ClusterLinkPut:
+      type: object
+      properties:
+        description:
+          type: string
+        config:
+          type: object
+          additionalProperties:
+            type: string
+    RemoteClusterLinkPost:
+      type: object
+      description: LXD cluster link creation payload extended with the cluster manager fields.
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        type:
+          type: string
+          enum: [bidirectional, unidirectional, public]
+        config:
+          type: object
+          additionalProperties:
+            type: string
+        trust_token:
+          type: string
+        cluster_certificate:
+          type: string
+        fingerprint:
+          type: string
+        remote_address:
+          type: string
+          description: Only valid for public cluster links.
+        source_auth_groups:
+          type: array
+          items:
+            type: string
+          description: Auth groups applied to the identity on the source cluster. Only allowed for bidirectional links.
+        target_cluster:
+          type: string
+          description: Name of the registered remote cluster to link with. Must differ from the source cluster.
+        target_auth_groups:
+          type: array
+          items:
+            type: string
+          description: Auth groups applied to the identity on the target cluster. Allowed for bidirectional and unidirectional links.
+      required:
+        - type
+        - target_cluster
+    Replicator:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        project:
+          type: string
+        config:
+          type: object
+          additionalProperties:
+            type: string
+        last_run_at:
+          type: string
+          format: date-time
+        last_run_status:
+          type: string
+        last_success_at:
+          type: string
+          format: date-time
+        last_success_oldest_snapshot_at:
+          type: string
+          format: date-time
+    ReplicatorPut:
+      type: object
+      properties:
+        description:
+          type: string
+        config:
+          type: object
+          additionalProperties:
+            type: string
+    ReplicatorsPost:
+      allOf:
+        - $ref: "#/components/schemas/ReplicatorPut"
+        - type: object
+          properties:
+            name:
+              type: string
+          required:
+            - name
+    ReplicatorState:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [Pending, Running, Completed, Failed]
+    ReplicatorStatePut:
+      type: object
+      properties:
+        action:
+          type: string
+          enum: [start, restore]
+      required:
+        - action
+    Project:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        config:
+          type: object
+          additionalProperties:
+            type: string
+        used_by:
+          type: array
+          items:
+            type: string
+        replica_mode:
+          type: string
+          enum: [leader, standby]
+    ProjectPut:
+      type: object
+      properties:
+        description:
+          type: string
+        config:
+          type: object
+          additionalProperties:
+            type: string
+    ProjectsPost:
+      allOf:
+        - $ref: "#/components/schemas/ProjectPut"
+        - type: object
+          properties:
+            name:
+              type: string
+            storage:
+              type: string
+            network:
+              type: string
+          required:
+            - name
+    ProjectState:
+      type: object
+      properties:
+        resources:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              Limit:
+                type: integer
+                format: int64
+              Usage:
+                type: integer
+                format: int64
+    ProjectStatePut:
+      type: object
+      properties:
+        replica_mode:
+          type: string
+          description: Replica mode of the project. An empty string clears the replica mode.
+          enum: ["", leader, standby]
+      required:
+        - replica_mode
+    Operation:
+      type: object
+      properties:
+        id:
+          type: string
+        class:
+          type: string
+        description:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+        status_code:
+          type: integer
+        resources:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        metadata:
+          type: object
+          additionalProperties: true
+          nullable: true
+        may_cancel:
+          type: boolean
+        err:
+          type: string
+        err_code:
+          type: integer
+          description: Error code of the operation.
+        child_count:
+          type: integer
+          description: Number of child operations.
+        location:
+          type: string
+          description: Cluster member the operation was found on.
+        requestor:
+          $ref: "#/components/schemas/OperationRequestor"
+    OperationRequestor:
+      type: object
+      description: Original requestor of an operation.
+      properties:
+        username:
+          type: string
+          description: Identifier of the identity, or the username when using the unix socket.
+        protocol:
+          type: string
+          description: Method used to authenticate the requestor.
+        address:
+          type: string
+          description: Origin address of the request.
+    Response:
+      type: object
+      properties:
+        type:
+          type: string
+          description: API response type (sync, async, error)
+        status:
+          type: string
+        status_code:
+          type: integer
+        operation:
+          type: string
+        error:
+          type: string
+        error_code:
+          type: integer
+        metadata:
+          description: Endpoint-specific payload
+          nullable: true
+    ResponseAPIRoot:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              $ref: "#/components/schemas/APIRoot"
+    ResponseConfiguration:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              $ref: "#/components/schemas/Configuration"
+    ResponseRemoteClusters:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              type: array
+              items:
+                $ref: "#/components/schemas/RemoteCluster"
+    ResponseRemoteCluster:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              $ref: "#/components/schemas/RemoteCluster"
+    ResponseRemoteClusterTokens:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              type: array
+              items:
+                $ref: "#/components/schemas/RemoteClusterToken"
+    ResponseRemoteClusterTokenPostResponse:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              $ref: "#/components/schemas/RemoteClusterTokenPostResponse"
+    ResponseEmpty:
+      allOf:
+        - $ref: "#/components/schemas/Response"
+        - type: object
+          properties:
+            metadata:
+              nullable: true
+    APIRoot:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        trusted:
+          type: boolean
+      required:
+        - email
+        - name
+        - trusted
+    ConfigData:
+      type: object
+      properties:
+        value:
+          type: string
+        description:
+          type: string
+        title:
+          type: string
+      required:
+        - value
+        - description
+        - title
+    Configuration:
+      type: object
+      properties:
+        api_version:
+          $ref: "#/components/schemas/ConfigData"
+        version:
+          $ref: "#/components/schemas/ConfigData"
+        cluster_connector_domain:
+          $ref: "#/components/schemas/ConfigData"
+        cluster_connector_port:
+          $ref: "#/components/schemas/ConfigData"
+        oidc_client_id:
+          $ref: "#/components/schemas/ConfigData"
+        oidc_client_secret:
+          $ref: "#/components/schemas/ConfigData"
+        oidc_issuer:
+          $ref: "#/components/schemas/ConfigData"
+        oidc_audience:
+          $ref: "#/components/schemas/ConfigData"
+        db_connection_string:
+          $ref: "#/components/schemas/ConfigData"
+        db_max_idle_conns:
+          $ref: "#/components/schemas/ConfigData"
+        db_max_open_conns:
+          $ref: "#/components/schemas/ConfigData"
+        grafana_base_url:
+          $ref: "#/components/schemas/ConfigData"
+        prometheus_base_url:
+          $ref: "#/components/schemas/ConfigData"
+        rate_limit_refill_rate:
+          $ref: "#/components/schemas/ConfigData"
+        rate_limit_bucket_size:
+          $ref: "#/components/schemas/ConfigData"
+        rate_limit_client_active_interval:
+          $ref: "#/components/schemas/ConfigData"
+        rate_limit_cleanup_interval:
+          $ref: "#/components/schemas/ConfigData"
+        rate_limit_log_interval:
+          $ref: "#/components/schemas/ConfigData"
+        rate_limit_max_clients:
+          $ref: "#/components/schemas/ConfigData"
+      required:
+        - api_version
+        - version
+        - cluster_connector_domain
+        - cluster_connector_port
+        - oidc_client_id
+        - oidc_client_secret
+        - oidc_issuer
+        - oidc_audience
+        - db_connection_string
+        - db_max_idle_conns
+        - db_max_open_conns
+        - grafana_base_url
+        - prometheus_base_url
+        - rate_limit_refill_rate
+        - rate_limit_bucket_size
+        - rate_limit_client_active_interval
+        - rate_limit_cleanup_interval
+        - rate_limit_log_interval
+        - rate_limit_max_clients
+    StatusDistribution:
+      type: object
+      properties:
+        status:
+          type: string
+        count:
+          type: integer
+          format: int64
+      required:
+        - status
+        - count
+    StoragePoolUsage:
+      type: object
+      properties:
+        name:
+          type: string
+        member:
+          type: string
+        total:
+          type: integer
+          format: int64
+        usage:
+          type: integer
+          format: int64
+      required:
+        - name
+        - member
+        - total
+        - usage
+    RemoteCluster:
+      type: object
+      properties:
+        name:
+          type: string
+        cluster_uuid:
+          type: string
+        description:
+          type: string
+        cluster_certificate:
+          type: string
+        disk_threshold:
+          type: integer
+          format: int64
+        memory_threshold:
+          type: integer
+          format: int64
+        status:
+          type: string
+        tunnel_registered:
+          type: boolean
+        ceph_count:
+          type: integer
+          format: int64
+        ceph_statuses:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusDistribution"
+        cpu_total_count:
+          type: integer
+          format: int64
+        cpu_load_1:
+          type: string
+        cpu_load_5:
+          type: string
+        cpu_load_15:
+          type: string
+        memory_total_amount:
+          type: integer
+          format: int64
+        memory_usage:
+          type: integer
+          format: int64
+        storage_pool_usages:
+          type: array
+          items:
+            $ref: "#/components/schemas/StoragePoolUsage"
+        member_count:
+          type: integer
+          format: int64
+        member_statuses:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusDistribution"
+        instance_count:
+          type: integer
+          format: int64
+        instance_statuses:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusDistribution"
+        lxd_url:
+          type: string
+        joined_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        last_status_update_at:
+          type: string
+          format: date-time
+      required:
+        - name
+        - cluster_uuid
+        - tunnel_registered
+        - description
+        - cluster_certificate
+        - disk_threshold
+        - memory_threshold
+        - status
+        - ceph_count
+        - ceph_statuses
+        - cpu_total_count
+        - cpu_load_1
+        - cpu_load_5
+        - cpu_load_15
+        - memory_total_amount
+        - memory_usage
+        - storage_pool_usages
+        - member_count
+        - member_statuses
+        - instance_count
+        - instance_statuses
+        - lxd_url
+        - joined_at
+        - created_at
+        - last_status_update_at
+    RemoteClusterStatus:
+      type: string
+      enum:
+        - ACTIVE
+    RemoteClusterPatch:
+      type: object
+      properties:
+        status:
+          $ref: "#/components/schemas/RemoteClusterStatus"
+        description:
+          type: string
+          description: Omit to leave the description unchanged.
+        disk_threshold:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 100
+          description: Percentage between 0 and 100. 0 leaves the value unchanged.
+        memory_threshold:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 100
+          description: Percentage between 0 and 100. 0 leaves the value unchanged.
+    RemoteClusterTokenPost:
+      type: object
+      properties:
+        expiry:
+          type: string
+          format: date-time
+        cluster_name:
+          type: string
+        description:
+          type: string
+      required:
+        - cluster_name
+    RemoteClusterTokenPostResponse:
+      type: object
+      properties:
+        token:
+          type: string
+      required:
+        - token
+    RemoteClusterToken:
+      type: object
+      properties:
+        expiry:
+          type: string
+          format: date-time
+        cluster_name:
+          type: string
+        description:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - expiry
+        - cluster_name
+        - description
+        - created_at
+  examples:
+    ResponseAPIRoot:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata:
+          email: admin@example.com
+          name: Cluster Admin
+          trusted: true
+    ResponseConfiguration:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata:
+          api_version:
+            value: "1.0"
+            title: API Version
+            description: The version of the API being used
+          version:
+            value: "1.2.3"
+            title: Version
+            description: The version of MicroCloud Cluster Manager
+          cluster_connector_domain:
+            value: cluster-connector.example.com
+            title: Cluster Connector Domain
+            description: The host domain for the cluster-connector API
+          cluster_connector_port:
+            value: "8443"
+            title: Cluster Connector Port
+            description: The host port for the cluster-connector API
+          oidc_client_id:
+            value: manager-ui
+            title: OIDC Client ID
+            description: The OpenID Connect client ID for the application
+          oidc_client_secret:
+            value: "***"
+            title: OIDC Client Secret
+            description: The OpenID Connect client secret for the application
+          oidc_issuer:
+            value: https://issuer.example.com
+            title: OIDC Issuer
+            description: OpenID Connect Discovery URL for the provider
+          oidc_audience:
+            value: microcloud-cluster-manager
+            title: OIDC Audience
+            description: Expected audience value for the application
+          db_connection_string:
+            value: postgresql://user:pass@db:5432/microcloud?sslmode=require
+            title: Database Connection
+            description: The connection string for the Postgres database
+          db_max_idle_conns:
+            value: "10"
+            title: Database Max Idle Connections
+            description: The maximum number of idle connections in the database pool
+          db_max_open_conns:
+            value: "50"
+            title: Database Max Open Connections
+            description: The maximum number of open connections in the database pool
+          grafana_base_url:
+            value: https://grafana.example.com
+            title: Grafana base URL
+            description: The base url for grafana
+          prometheus_base_url:
+            value: https://prometheus.example.com
+            title: Prometheus base URL
+            description: The base url for prometheus
+          rate_limit_refill_rate:
+            value: "5.00"
+            title: Rate Limit Refill Rate
+            description: Tokens added to rate limiting bucket per second
+          rate_limit_bucket_size:
+            value: "10"
+            title: Rate Limit Bucket Size
+            description: Maximum tokens in the rate limiting bucket (requests/second)
+          rate_limit_client_active_interval:
+            value: 5m0s
+            title: Rate Limit Client Active Interval
+            description: Time after which inactive clients are available for clean up
+          rate_limit_cleanup_interval:
+            value: 1m0s
+            title: Rate Limit Cleanup Interval
+            description: Time between cleanup runs
+          rate_limit_log_interval:
+            value: 10m0s
+            title: Rate Limit Log Interval
+            description: Time between logs to avoid I/O strain
+          rate_limit_max_clients:
+            value: "1000"
+            title: Rate Limit Max Clients
+            description: Maximum number of clients to track in the rate limiter. If reached, new clients will be rejected.
+    ResponseRemoteClusters:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata:
+          - name: cluster-a
+            cluster_uuid: 7f3c2a1e-5b8d-4e6f-9a21-3c4d5e6f7a8b
+            tunnel_registered: true
+            description: Primary cluster
+            cluster_certificate: "-----BEGIN CERTIFICATE-----..."
+            disk_threshold: 80
+            memory_threshold: 85
+            status: ACTIVE
+            ceph_count: 3
+            ceph_statuses:
+              - status: healthy
+                count: 3
+            cpu_total_count: 48
+            cpu_load_1: "0.12"
+            cpu_load_5: "0.25"
+            cpu_load_15: "0.30"
+            memory_total_amount: 34359738368
+            memory_usage: 8589934592
+            storage_pool_usages:
+              - name: default
+                member: node-1
+                total: 1099511627776
+                usage: 219902325555
+            member_count: 3
+            member_statuses:
+              - status: online
+                count: 3
+            instance_count: 120
+            instance_statuses:
+              - status: running
+                count: 118
+            lxd_url: https://lxd.example.com
+            joined_at: "2026-02-01T10:00:00Z"
+            created_at: "2026-01-15T08:30:00Z"
+            last_status_update_at: "2026-02-18T12:34:56Z"
+    ResponseRemoteCluster:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata:
+          name: cluster-a
+          cluster_uuid: 7f3c2a1e-5b8d-4e6f-9a21-3c4d5e6f7a8b
+          tunnel_registered: true
+          description: Primary cluster
+          cluster_certificate: "-----BEGIN CERTIFICATE-----..."
+          disk_threshold: 80
+          memory_threshold: 85
+          status: ACTIVE
+          ceph_count: 3
+          ceph_statuses:
+            - status: healthy
+              count: 3
+          cpu_total_count: 48
+          cpu_load_1: "0.12"
+          cpu_load_5: "0.25"
+          cpu_load_15: "0.30"
+          memory_total_amount: 34359738368
+          memory_usage: 8589934592
+          storage_pool_usages:
+            - name: default
+              member: node-1
+              total: 1099511627776
+              usage: 219902325555
+          member_count: 3
+          member_statuses:
+            - status: online
+              count: 3
+          instance_count: 120
+          instance_statuses:
+            - status: running
+              count: 118
+          lxd_url: https://lxd.example.com
+          joined_at: "2026-02-01T10:00:00Z"
+          created_at: "2026-01-15T08:30:00Z"
+          last_status_update_at: "2026-02-18T12:34:56Z"
+    ResponseRemoteClusterTokens:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata:
+          - expiry: "2026-02-19T12:00:00Z"
+            cluster_name: cluster-a
+            description: Join token for cluster-a
+            created_at: "2026-02-18T09:00:00Z"
+    ResponseRemoteClusterTokenPostResponse:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata:
+          token: eyJzZWNyZXQiOiJzZWNyZXQiLCJleHBpcmVzX2F0IjoiMjAyNi0wMi0xOVQxMjowMDowMFoiLCJhZGRyZXNzZXMiOlsiY2x1c3Rlci1jb25uZWN0b3IuZXhhbXBsZS5jb206ODQ0MyJdLCJzZXJ2ZXJfbmFtZSI6ImNsdXN0ZXItYSIsImZpbmdlcnByaW50IjoiYWJjZGVmIn0=
+    ResponseEmpty:
+      value:
+        type: sync
+        status: Success
+        status_code: 200
+        metadata: null
+    ResponseErrorBadRequest:
+      value:
+        type: error
+        status: Error
+        status_code: 400
+        error: invalid payload
+        metadata: null
+    ResponseErrorNotFound:
+      value:
+        type: error
+        status: Error
+        status_code: 404
+        error: RemoteCluster not found
+        metadata: null
+    ResponseErrorConflict:
+      value:
+        type: error
+        status: Error
+        status_code: 409
+        error: RemoteCluster conflict
+        metadata: null
+    ResponseErrorBadGateway:
+      value:
+        type: error
+        status: Error
+        status_code: 502
+        error: 'Request to cluster "cluster-1" failed: tunnel closed'
+        metadata: null
+    ResponseErrorInternal:
+      value:
+        type: error
+        status: Error
+        status_code: 500
+        error: "database connection error: connection refused"
+        metadata: null
+    RemoteClusterPatch:
+      value:
+        status: ACTIVE
+        description: Updated description
+        disk_threshold: 75
+        memory_threshold: 80
+    RemoteClusterTokenPost:
+      value:
+        expiry: "2026-02-19T12:00:00Z"
+        cluster_name: cluster-a
+        description: Join token for cluster-a

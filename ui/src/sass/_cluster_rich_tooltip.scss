@@ -1,0 +1,19 @@
+@import "rich_tooltip";
+
+.cluster-rich-tooltip-table {
+  .rich-tooltip-row-content {
+    padding-inline-start: 1.25rem;
+  }
+
+  .status-row .rich-tooltip-row-content {
+    position: relative;
+
+    .status-icon {
+      inset-block-start: 50%;
+      inset-inline-start: 0;
+      margin: 0;
+      position: absolute;
+      transform: translateY(-50%);
+    }
+  }
+}
