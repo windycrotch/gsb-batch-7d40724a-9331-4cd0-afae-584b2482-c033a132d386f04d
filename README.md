@@ -1,0 +1,573 @@
+<div align="center" style="margin-bottom: 20px;">
+  <img src="static/rota_logo.png" alt="rota" width="100px">
+  <h1 align="center">
+  Rota - Proxy Rotation Platform
+  </h1>
+</div>
+
+<p align="center">
+  <a href="https://github.com/alpkeskin/rota/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/github/release/alpkeskin/rota.svg?size=sm&mode=dark"><img alt="Release" src="https://www.shieldcn.dev/github/release/alpkeskin/rota.svg?size=sm&mode=light"></picture></a>
+  <a href="https://github.com/alpkeskin/rota/actions"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/github/ci/alpkeskin/rota.svg?variant=secondary&size=sm&mode=dark"><img alt="CI" src="https://www.shieldcn.dev/github/ci/alpkeskin/rota.svg?variant=secondary&size=sm&mode=light"></picture></a>
+  <a href="https://opensource.org/licenses/Apache-2.0"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/github/license/alpkeskin/rota.svg?variant=ghost&size=sm&mode=dark"><img alt="License" src="https://www.shieldcn.dev/github/license/alpkeskin/rota.svg?variant=ghost&size=sm&mode=light"></picture></a>
+  <a href="https://github.com/alpkeskin/rota/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/github/stars/alpkeskin/rota.svg?variant=secondary&size=sm&mode=dark"><img alt="GitHub stars" src="https://www.shieldcn.dev/github/stars/alpkeskin/rota.svg?variant=secondary&size=sm&mode=light"></picture></a>
+  <a href="https://github.com/alpkeskin/rota/commits/main"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/github/last-commit/alpkeskin/rota.svg?variant=secondary&size=sm&mode=dark"><img alt="Last commit" src="https://www.shieldcn.dev/github/last-commit/alpkeskin/rota.svg?variant=secondary&size=sm&mode=light"></picture></a>
+</p>
+<p align="center">
+  <a href="https://golang.org"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/badge/Go-1.25-00ADD8.svg?logo=go&variant=branded&size=sm&mode=dark"><img alt="Go 1.25" src="https://www.shieldcn.dev/badge/Go-1.25-00ADD8.svg?logo=go&variant=branded&size=sm&mode=light"></picture></a>
+  <a href="https://nextjs.org"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/badge/Next.js-16-000000.svg?logo=nextdotjs&variant=branded&size=sm&mode=dark"><img alt="Next.js 16" src="https://www.shieldcn.dev/badge/Next.js-16-000000.svg?logo=nextdotjs&variant=branded&size=sm&mode=light"></picture></a>
+  <a href="https://www.timescale.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/badge/TimescaleDB-2.22-FDB515.svg?logo=timescale&variant=branded&size=sm&mode=dark"><img alt="TimescaleDB 2.22" src="https://www.shieldcn.dev/badge/TimescaleDB-2.22-FDB515.svg?logo=timescale&variant=branded&size=sm&mode=light"></picture></a>
+  <a href="https://ghcr.io/alpkeskin/rota"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.shieldcn.dev/badge/Container-Docker-2496ED.svg?logo=docker&variant=branded&size=sm&mode=dark"><img alt="Docker" src="https://www.shieldcn.dev/badge/Container-Docker-2496ED.svg?logo=docker&variant=branded&size=sm&mode=light"></picture></a>
+</p>
+
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="static/dashboard-light.png">
+  <img src="static/dashboard.png" alt="Rota dashboard — overview page">
+</picture>
+
+
+## 🎯 Overview
+
+**Rota** is a self-hosted proxy rotation platform: a Go proxy server that rotates thousands of upstream proxies with health checks, pools and per-user routing, plus a real-time dashboard on TimescaleDB. One `docker compose up` gives you the proxy on `:8000` and everything else behind a single origin.
+
+---
+
+## ✨ What it does
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**🔄 Proxy engine**
+- Random, round-robin, least-connections or time-based rotation
+- HTTP, HTTPS, SOCKS4, SOCKS4A, SOCKS5 upstreams
+- Pooled keep-alive transports, `splice(2)` tunneling on Linux, batched telemetry
+- Health checks, unhealthy-proxy removal, dead-proxy cleanup
+- Timeouts, retries, redirects, rate limiting, upstream chaining (Burp, ZAP)
+
+</td>
+<td width="50%" valign="top">
+
+**📥 Sources & GeoIP**
+- Remote `ip:port` lists fetched on a per-source schedule
+- Per-source protocol and stale-proxy cleanup
+- Country / region / city / ISP via ip-api.com or a local MaxMind DB
+- Geo explorer: countries → cities, with proxy counts
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🗂️ Pools**
+- Group proxies by geo, ISP substring or custom tags — mixed freely
+- Per-pool rotation: round-robin, random or sticky (N requests per IP)
+- Auto or manual membership sync; cron health checks with live progress
+- TXT / CSV export and webhook alerts (Slack, Telegram topics, anything)
+
+</td>
+<td valign="top">
+
+**👤 Users & routing**
+- `http://user:pass@host:8000` — each user gets a main pool + ordered fallbacks
+- Automatic failover across the chain, fresh proxy on every retry
+- Per-user `requests_per_minute` cap and working-proxy export API
+- All requests, success rates and response times tracked per proxy
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🔐 Security**
+- JWT-protected API; signing key persisted so sessions survive restarts
+- Bcrypt admin credentials, changeable from the dashboard
+- Login brute-force protection (per-IP + global), spoof-safe behind a proxy
+- WebSocket origin validation
+
+</td>
+<td valign="top">
+
+**📊 Dashboard**
+- Live overview over WebSocket, response-time and outcome charts
+- Every filter, sort, page and tab is in the URL — a screen is a link
+- Proxies: tag, test, import `.txt`, export `txt` / `json` / `csv`, bulk edit
+- Live log stream, system metrics, settings editable without a restart
+- Dense hairline design, light / dark / system, works at 375px
+
+</td>
+</tr>
+</table>
+
+---
+
+## 🚀 Quick Start
+
+### Using Docker Compose (Recommended)
+
+Everything runs behind a single entry point, so there's just one URL to open and
+no API URL to configure.
+
+```bash
+# 1. Clone and start — no config file needed
+git clone https://github.com/alpkeskin/rota.git
+cd rota
+docker compose up -d          # or: make up
+
+# 2. Grab the auto-generated admin password from the logs
+make password                  # or: docker compose logs rota-core | grep -i password
+```
+
+Then open **http://localhost** and log in with user `admin` and the password
+from the logs. That's it — the dashboard, API and live logs are all served from
+the same origin, so it works the same whether you're on `localhost` or a remote
+server's IP.
+
+**What's exposed:**
+- 🌐 **Web UI + API**: http://localhost (everything — `/`, `/api`, `/docs`)
+- 🔄 **Proxy**: `localhost:8000` (what your clients connect through)
+
+> First-boot credentials are seeded once. Leave `ROTA_ADMIN_PASSWORD` unset to
+> get a strong random password (shown in the logs), or set it in `.env` to pick
+> your own. Change it anytime via **Settings → Admin account**.
+
+`make help` lists the shortcuts: `up`, `build`, `down`, `restart`, `logs`, `ps`,
+`password`, `dev-core`, `dev-dashboard`.
+
+### Configuration
+
+No `.env` is required — defaults work out of the box. Copy `cp .env.example .env`
+only to change something. The common knobs:
+
+| Variable | Default | Description |
+|---|---|---|
+| `SITE_ADDRESS` | `:80` | Web entry address. Set a domain for automatic HTTPS |
+| `ROTA_ADMIN_PASSWORD` | _(random)_ | Initial admin password; blank → generated & logged |
+| `ROTA_ADMIN_USER` | `admin` | Initial dashboard username (seeded once) |
+| `JWT_SECRET` | _(generated, stored in DB)_ | Dashboard session signing key. Leave unset; set only to manage rotation yourself (changing it logs everyone out) |
+| `PROXY_PORT` | `8000` | Host port for the proxy your clients connect to |
+| `HTTP_PORT` / `HTTPS_PORT` | `80` / `443` | Web entry ports (Caddy) |
+| `DB_PASSWORD` | `rota_password` | TimescaleDB password |
+| `CORS_ALLOWED_ORIGINS` | `*` | API CORS allowlist (irrelevant behind the proxy) |
+| `TRUST_PROXY_HEADERS` | `true` | Trust `X-Forwarded-For`/`X-Real-IP` for the login rate limiter. Keep `true` behind the bundled Caddy; set `false` if the API is exposed directly |
+| `LOG_LEVEL` | `info` | Log verbosity: `debug`, `info`, `warn`, `error` |
+
+See `.env.example` for the full list including auth brute-force protection.
+
+> **Note**: `ROTA_ADMIN_USER` / `ROTA_ADMIN_PASSWORD` are only used when the
+> database is empty (first start). Afterwards, use **Settings → Admin account**.
+
+> **Note**: the `./data` directory stores MaxMind `.mmdb` files (GeoIP
+> provider) and must be writable by the core container, which runs as uid
+> 1000. It is committed with a `.gitkeep` so it exists with your ownership
+> before the first `docker compose up`; if you created it manually (or Docker
+> created it as root), fix ownership with `chown 1000:1000 data` — otherwise
+> the MMDB download fails with a permission error.
+
+### Production Deployment (HTTPS)
+
+Point a domain at the server and set one variable — Caddy obtains and renews a
+TLS certificate automatically:
+
+```bash
+# .env
+SITE_ADDRESS=rota.example.com
+DB_PASSWORD=a-strong-random-password
+ROTA_ADMIN_PASSWORD=a-strong-password
+```
+
+```bash
+docker compose up -d --build
+```
+
+Everything is then served over HTTPS at `https://rota.example.com` — no separate
+API host, no dashboard rebuild when the domain changes.
+
+### Using Docker
+
+Both services are published to GitHub Container Registry on every release:
+
+| Image | What it is |
+|---|---|
+| `ghcr.io/alpkeskin/rota` | Core — proxy server (`:8000`) + REST API (`:8001`) |
+| `ghcr.io/alpkeskin/rota-dashboard` | Next.js dashboard (`:3000`), meant to sit behind a reverse proxy that forwards `/api`, `/ws` and `/docs` to the core (see `Caddyfile`) |
+
+Run the core on its own:
+
+```bash
+# Pull from GitHub Container Registry
+docker pull ghcr.io/alpkeskin/rota:latest
+
+# Run with basic configuration
+docker run -d \
+  --name rota-core \
+  -p 8000:8000 \
+  -p 8001:8001 \
+  -e DB_HOST=your-db-host \
+  -e DB_USER=rota \
+  -e DB_PASSWORD=your-password \
+  ghcr.io/alpkeskin/rota:latest
+```
+
+### Standalone binary (no Docker)
+
+Every release ships the core as a single static binary for Linux (amd64, arm64),
+macOS (arm64, amd64) and Windows (amd64) — see the
+[releases page](https://github.com/alpkeskin/rota/releases). It runs the proxy
+(`:8000`) and the REST API (`:8001`, Swagger UI at `/docs`); the web dashboard
+is not included, so you manage proxies, pools and users through the API.
+
+It still needs a **TimescaleDB** to connect to — install it natively
+([Timescale ships packages and a Windows installer](https://docs.timescale.com/self-hosted/latest/install/))
+or point it at any existing instance.
+
+```bash
+# 1. Unpack the archive for your platform, then put the DB connection next to it
+cp .env.example .env        # set DB_HOST / DB_USER / DB_PASSWORD / DB_NAME (+ ROTA_ADMIN_PASSWORD)
+
+# 2. Run — .env is read from the working directory; real env vars take precedence
+./rota                      # Windows: rota.exe
+
+# 3. Use it
+curl -x http://localhost:8000 https://api.ipify.org
+open http://localhost:8001/docs
+```
+
+`checksums.txt` on the release lists the SHA-256 of every archive.
+
+### From Source
+
+```bash
+# Prerequisites: Go 1.25.3+, Node.js 20+, pnpm, and TimescaleDB reachable
+
+# Clone the repository
+git clone https://github.com/alpkeskin/rota.git
+cd rota
+
+# Start the Go core (serves API on :8001, proxy on :8000)
+make dev-core            # or: cd core && go run ./cmd/server
+
+# In a second terminal, start the dashboard.
+# Dev runs on separate ports, so point the browser at the core directly:
+cd dashboard
+cp .env.local.example .env.local     # sets NEXT_PUBLIC_API_URL=http://localhost:8001
+make -C .. dev-dashboard             # or: pnpm install && pnpm dev
+```
+
+> The DB connection and admin credentials come from the same environment
+> variables as the Docker setup (see `.env.example`).
+
+### Testing the Proxy
+
+```bash
+# Route traffic through Rota proxy
+curl -x http://localhost:8000 https://api.ipify.org?format=json
+
+# Per-user pool routing (after creating a Proxy User in the dashboard)
+curl -x http://myuser:mypassword@localhost:8000 https://api.ipify.org?format=json
+
+# Using environment variables
+export HTTP_PROXY=http://localhost:8000
+export HTTPS_PROXY=http://localhost:8000
+curl https://api.ipify.org?format=json
+```
+
+---
+
+## 📚 API Documentation
+
+### Interactive API Documentation (Swagger)
+
+Rota provides interactive API documentation. Once the stack is running, you can access it at:
+
+```
+http://localhost/docs
+```
+
+The docs interface allows you to:
+- 📖 Browse all available API endpoints
+- 🧪 Test API requests directly from your browser
+- 📝 View request/response schemas
+- 🔍 Explore authentication requirements
+
+**Quick Access:**
+- **API docs**: http://localhost/docs
+- **OpenAPI Spec**: http://localhost/api/v1/swagger.json
+
+---
+
+## 🏗️ Architecture
+
+Rota is a monorepo. A single reverse proxy (Caddy) is the only web entry point,
+so the browser talks to one origin; the dashboard, API and WebSockets are all
+same-origin behind it. Only the proxy port is exposed separately.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="static/architecture-dark.png">
+  <img src="static/architecture.png" alt="Architecture: admin browser → Caddy → dashboard and Go core; core ↔ TimescaleDB; clients → core :8000 → upstream proxies">
+</picture>
+
+<sub>Diagram sources live in <code>docs/diagrams/</code> (self-contained HTML/SVG, generated with <a href="https://github.com/cathrynlavery/diagram-design">diagram-design</a>).</sub>
+
+---
+
+### Rotation Strategies
+
+- **Random**: Select a random proxy for each request
+- **Round Robin**: Distribute requests evenly across all proxies
+- **Least Connections**: Route to the proxy with fewest active connections
+- **Time-Based**: Rotate proxies at fixed intervals
+
+---
+
+## 🐳 Deployment
+
+### Production Deployment
+
+#### Using Docker Compose
+
+```bash
+# Production configuration
+docker compose -f docker-compose.yml up -d
+
+# Enable auto-restart
+docker compose up -d --restart=unless-stopped
+```
+
+---
+
+## 🗂️ Proxy Sources & Pools
+
+### How Proxy Sources work
+
+1. Go to **Sources** in the dashboard
+2. Add a URL pointing to a plain-text proxy list (one `ip:port` per line)
+3. Choose the protocol and refresh interval
+4. Pick **Fetch now** from the row menu or wait for the scheduler
+
+The system will:
+- Download and parse the list
+- Upsert proxies into the database (duplicates ignored)
+- Automatically look up GeoIP data for every new proxy
+- Re-sync all pools that have `Auto-sync` enabled
+
+### Geo Distribution & Pools
+
+After proxies are geolocated, open the **Pools → Geo distribution** tab:
+
+- Browse all proxy-holding countries; click a country to expand cities
+- Check individual countries or cities; mix them freely
+- Click **Create Pool from selection** — the pool is created and filled instantly
+
+Pools also support **ISP filters** (substring match, OR logic) and **tag filters** (AND logic — proxy must carry all specified tags). Combine geo + ISP + tags in any combination.
+
+#### Pool Sync Modes
+
+| Mode | Behaviour |
+|------|-----------|
+| `auto` | Pool membership is rebuilt automatically after every proxy import or geo-enrichment |
+| `manual` | Membership only changes when you press **Sync** — useful for curated pools |
+
+#### Exporting a Pool
+
+```bash
+# Plain text — one protocol://ip:port per line
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost/api/v1/pools/{id}/export?format=txt" -o pool.txt
+
+# CSV — with status, geo, ISP, success rate
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost/api/v1/pools/{id}/export?format=csv" -o pool.csv
+```
+
+#### Webhook Alerts
+
+Add an alert rule to a pool to be notified when the active proxy count drops below a threshold:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  "http://localhost/api/v1/pools/{id}/alert-rules" \
+  -d '{
+    "enabled": true,
+    "min_active_proxies": 10,
+    "webhook_url": "https://hooks.slack.com/...",
+    "cooldown_minutes": 30
+  }'
+```
+
+Payload sent to the webhook:
+```json
+{
+  "event": "pool.degraded",
+  "pool_id": 1,
+  "pool_name": "US Residential",
+  "active_proxies": 3,
+  "total_proxies": 50,
+  "threshold": 10,
+  "fired_at": "2026-04-02T04:30:00Z"
+}
+```
+
+##### Telegram alerts (group topics)
+
+Any other URL receives the generic JSON payload above. When the webhook host is
+`api.telegram.org`, Rota instead calls the Telegram Bot API `sendMessage` method
+and **generates the message text for you** — so you don't need a `text=`
+parameter. To alert a topic inside a group:
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Add the bot to your group and give it permission to post in the topic.
+3. Find the group's numeric `chat_id` (a negative number, e.g. `-1001234567890`)
+   and the topic's `message_thread_id`.
+4. Set the alert rule's **Webhook URL** to:
+
+```
+https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<-100...>&message_thread_id=<topic_id>
+```
+
+- `message_thread_id` is optional — omit it to post to the group's main channel.
+- The `bot` prefix on the token is required by Telegram; Rota adds it
+  automatically if you leave it out.
+- `webhook_method` is ignored for Telegram (always `POST`).
+
+The delivered message looks like:
+
+```
+🔴 Rota pool alert
+Pool: US Residential (#1)
+Active proxies: 8 / 9
+Threshold: 9
+```
+
+### Per-User Routing
+
+1. Create pools for each location/use-case
+2. Go to **Users**, click **Add user**
+3. Set a main pool and optional fallback pools (in priority order)
+4. Configure max retries across the chain and an optional `requests_per_minute` cap
+
+Users connect as:
+```
+http://username:password@your-proxy-host:8000
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="static/routing-dark.png">
+  <img src="static/routing.png" alt="Flowchart: request on :8000 → with credentials use the user's main pool, fall back to the next pool when none is alive, forward via a proxy, retry with a fresh proxy until it answers; without credentials use global rotation" width="640">
+</picture>
+
+If the main pool has no live IPs the request automatically cascades to the next fallback pool; each retry picks a fresh proxy and skips the ones that already failed.
+
+#### Exporting a user's working proxies
+
+Turn on **Export API** for the user, then fetch the alive proxies of their main pool (or any pool) with the user's own credentials — handy for tools that want a raw list instead of routing through Rota:
+
+```bash
+# One proxy per line; default = the user's main pool, raw address[:user:pass]
+curl "http://localhost/api/v1/proxy-users/export-working-proxies?username=myuser&password=mypassword"
+
+# A specific pool, capped, as protocol://[user:pass@]address
+curl "http://localhost/api/v1/proxy-users/export-working-proxies?username=myuser&password=mypassword&pool=US%20Residential&count=50&format=url"
+```
+
+The dashboard builds this link for you from the row menu (**Users → ⌄ → Export link**). The password travels in the query string, so keep such links private.
+
+---
+
+## 🔐 API Authentication
+
+All API endpoints require a JWT bearer token obtained from `POST /api/v1/auth/login`.
+
+```bash
+# Login
+TOKEN=$(curl -s -X POST http://localhost/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"yourpassword"}' | jq -r '.token')
+
+# Use token
+curl -H "Authorization: Bearer $TOKEN" http://localhost/api/v1/proxies
+```
+
+Public endpoints (no token required):
+- `GET /health`
+- `POST /api/v1/auth/login`
+
+### Brute-Force Protection
+
+The login endpoint has two independent rate-limit mechanisms:
+
+| Mechanism | Trigger | Response |
+|-----------|---------|----------|
+| **Per-IP block** | ≥ `AUTH_IP_MAX_ATTEMPTS` failed attempts from one IP within `AUTH_IP_WINDOW_MINUTES` minutes | `429` — IP blocked for `AUTH_IP_BLOCK_MINUTES` minutes |
+| **Global lockout** | ≥ `AUTH_GLOBAL_MAX_PER_MINUTE` total attempts per minute across all IPs | `429` — login disabled for everyone for `AUTH_GLOBAL_LOCKOUT_MINUTES` minute(s) |
+
+Both responses include a `Retry-After` header. All thresholds are configurable via `.env`.
+
+> **Behind a reverse proxy?** Per-IP tracking uses the socket peer address by
+> default. Set `TRUST_PROXY_HEADERS=true` (the default in the bundled Caddy
+> setup) so the real client IP is read from `X-Forwarded-For` instead of the
+> proxy's address. Leave it `false` when the API is exposed directly, otherwise
+> a client could forge the header to dodge the per-IP block.
+
+The dashboard automatically redirects to the login page with a *"Session expired"* message when a `401` response is received.
+
+---
+
+## 🤝 Contributing
+
+Contributions are welcome! We appreciate meaningful contributions that add value to the project.
+
+### How to Contribute
+
+1. **Fork the repository**
+2. **Create a feature branch**: `git checkout -b feature/amazing-feature`
+3. **Make your changes**
+4. **Commit your changes**: `git commit -m 'Add amazing feature'`
+5. **Push to the branch**: `git push origin feature/amazing-feature`
+6. **Open a Pull Request**
+
+### Contribution Guidelines
+
+- Write clear, descriptive commit messages
+- Add tests for new features
+- Update documentation as needed
+- Follow existing code style and conventions
+- Ensure all tests pass before submitting PR
+- One feature/fix per pull request
+
+**Note**: Pull requests that do not contribute significant improvements or fixes will not be accepted.
+
+### Development Workflow
+
+```bash
+# 1. Create feature branch
+git checkout -b feature/my-feature
+
+# 2. Make changes and test
+make test
+
+# 3. Commit changes
+git add .
+git commit -m "feat: add my feature"
+
+# 4. Push and create PR
+git push origin feature/my-feature
+```
+
+---
+
+## 📝 License
+
+This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
+
+---
+
+<div align="center">
+  <p>
+    <sub>Built with ❤️ by <a href="https://github.com/alpkeskin">Alp Keskin</a></sub>
+  </p>
+  <p>
+    <sub>⭐ Star this repository if you find it useful!</sub>
+  </p>
+</div>

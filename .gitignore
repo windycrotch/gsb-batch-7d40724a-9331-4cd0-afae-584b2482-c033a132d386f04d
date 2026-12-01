@@ -1,0 +1,64 @@
+# If you prefer the allow list template instead of the deny list, see community template:
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+#
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# Other
+.DS_Store
+*.txt
+
+# Logs
+*.log
+
+# Environment variables
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Binaries
+bin/
+dist/
+
+# Coverage
+coverage.txt
+
+# Other
+test_client/
+.claude/
+old_codes/
+
+# Local data volumes (TimescaleDB, etc.) — keep the dir itself so Docker
+# doesn't create the bind mount as root (the core runs as uid 1000).
+data/*
+!data/.gitkeep
+
+# external brain
+rota_brain/
+CLAUDE.md
