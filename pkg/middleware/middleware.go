@@ -1,0 +1,156 @@
+package middleware
+
+import (
+	"context"
+	"net/http"
+	"runtime/debug"
+	"time"
+
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/rs/xid"
+	"github.com/rs/zerolog/log"
+)
+
+func IsAuthenticated(apiKey string) func(next http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if token := r.Header.Get("X-API-Token"); token != "" {
+				// check header
+				if token != apiKey {
+					http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+					return
+				}
+				// add token to context
+				ctx := context.WithValue(r.Context(), "token", token)
+				r = r.WithContext(ctx)
+			} else if token := r.Header.Get("Authorization"); token != "" {
+				// check header
+				if token != apiKey {
+					http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+					return
+				}
+
+				// add token to context
+				ctx := context.WithValue(r.Context(), "token", token)
+				r = r.WithContext(ctx)
+
+			} else if key := r.URL.Query().Get("apikey"); key != "" {
+				// check query param lke ?apikey=TOKEN
+				if key != apiKey {
+					http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+					return
+				}
+
+				// add token to context
+				ctx := context.WithValue(r.Context(), "token", key)
+				r = r.WithContext(ctx)
+
+			} else {
+				// no credential supplied at all: fail closed
+				http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+				return
+			}
+
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// CorrelationIDHeader is the name of the HTTP Header which contains a correlation ID.
+// Exported so that it can be changed by developers
+var CorrelationIDHeader = "X-Correlation-ID"
+
+type correlationIDKey struct{}
+
+// CorrelationIDFromContext returns the request's correlation ID, or "" if ctx
+// has none.
+func CorrelationIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(correlationIDKey{}).(string)
+
+	return id
+}
+
+// CorrelationID is a middleware that injects a correlation ID into the context of each request.
+// A correlation ID is an alphanumeric string.
+func CorrelationID(next http.Handler) http.Handler {
+	fn := func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		id := r.Header.Get(CorrelationIDHeader)
+		if id == "" {
+			id = xid.New().String()
+		}
+		// set response header
+		w.Header().Set(CorrelationIDHeader, id)
+
+		// set request context
+		ctx = context.WithValue(ctx, correlationIDKey{}, id)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	}
+	return http.HandlerFunc(fn)
+}
+
+type loggingResponseWriter struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func newLoggingResponseWriter(w http.ResponseWriter) *loggingResponseWriter {
+	return &loggingResponseWriter{w, http.StatusOK}
+}
+
+func (lrw *loggingResponseWriter) WriteHeader(code int) {
+	lrw.statusCode = code
+	lrw.ResponseWriter.WriteHeader(code)
+}
+
+func RequestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+
+		l := log.Logger
+
+		// With copies the context; UpdateContext would append to the backing
+		// array the shared global logger hands every request, racing with
+		// concurrent requests
+		if id := CorrelationIDFromContext(r.Context()); id != "" {
+			l = l.With().Str("correlation_id", id).Logger()
+		}
+
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		//lrw := newLoggingResponseWriter(w)
+
+		r = r.WithContext(l.WithContext(r.Context()))
+
+		defer func() {
+			t2 := time.Now()
+
+			// Recover and record stack traces in case of a panic
+			if rec := recover(); rec != nil {
+				l.Error().
+					Str("type", "error").
+					Timestamp().
+					Interface("recover_info", rec).
+					Bytes("debug_stack", debug.Stack()).
+					Msg("log system error")
+
+				http.Error(ww, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			}
+
+			l.Trace().
+				Str("type", "access").
+				Str("method", r.Method).
+				Str("url", r.URL.RequestURI()).
+				Str("user_agent", r.UserAgent()).
+				Str("remote_ip", r.RemoteAddr).
+				Int("status_code", ww.Status()).
+				Str("bytes_in", r.Header.Get("Content-Length")).
+				Int64("bytes_in", r.ContentLength).
+				Int("bytes_out", ww.BytesWritten()).
+				Float64("latency_ms", float64(t2.Sub(start).Nanoseconds())/1000000.0).
+				Dur("elapsed_ms", time.Since(start)).
+				Msg("incoming request")
+		}()
+
+		next.ServeHTTP(ww, r)
+	})
+}
