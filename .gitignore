@@ -1,0 +1,32 @@
+# Binaries — anchor the bare name so it only matches the built binary at
+# the project root, not the `cmd/miniflake/` source directory.
+/miniflake
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Build
+/bin/
+/dist/
+
+# Test
+*.test
+*.out
+coverage.html
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data
+*.db
+*.duckdb
+/data/
+/stages/
