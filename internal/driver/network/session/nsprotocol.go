@@ -1,0 +1,1051 @@
+/*
+** Copyright (c) 2026 Oracle and/or its affiliates.
+**
+** The Universal Permissive License (UPL), Version 1.0
+**
+** Subject to the condition set forth below, permission is hereby granted to any
+** person obtaining a copy of this software, associated documentation and/or data
+** (collectively the "Software"), free of charge and under any and all copyright
+** rights in the Software, and any and all patent rights owned or freely
+** licensable by each licensor hereunder covering either (i) the unmodified
+** Software as contributed to or provided by such licensor, or (ii) the Larger
+** Works (as defined below), to deal in both
+**
+** (a) the Software, and
+** (b) any piece of software and/or hardware listed in the lrgrwrks.txt file if
+** one is included with the Software (each a "Larger Work" to which the Software
+** is contributed by such licensors),
+**
+** without restriction, including without limitation the rights to copy, create
+** derivative works of, display, perform, and distribute the Software and make,
+** use, sell, offer for sale, import, export, have made, and have sold the
+** Software and the Larger Work(s), and to sublicense the foregoing rights on
+** either these or other terms.
+**
+** This license is subject to the following condition:
+** The above copyright notice and either this complete permission notice or at
+** a minimum a reference to the UPL must be included in all copies or
+** substantial portions of the Software.
+**
+** THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+** IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+** FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+** AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+** LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+** OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+** SOFTWARE.
+ */
+
+package session
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/zlib"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/oracle/go-oracledb/v26/internal/common"
+	driverCommon "github.com/oracle/go-oracledb/v26/internal/driver/common"
+	"github.com/oracle/go-oracledb/v26/internal/driver/network/naming"
+	"github.com/oracle/go-oracledb/v26/internal/driver/network/transport"
+	oracleErrors "github.com/oracle/go-oracledb/v26/oracle/errors"
+)
+
+// networkSession represents a network session for communication with the server
+type networkSession struct {
+	connected           bool
+	isBreak             bool
+	isReset             bool
+	breakPosted         bool
+	endOfRequestSupport bool
+	supportsFastAuth    bool
+	redirectCount       int
+	resendCount         int
+	sAtts               *sessionAtts
+	ntAdapter           transport.NTAdapter
+	cData               []byte
+	cDataNVPair         interface{}
+	sndDatapkt          *dataPacket
+	rcvDatapkt          *dataPacket
+	controlPkt          *controlPacket
+	byteOrder           driverCommon.ByteOrder
+	rcvBuf              []byte
+	sndBuf              []byte
+	pendingPacket       []byte // to store pushed back packet from CheckinbandNotification
+	resetInProgress     bool
+}
+
+// cidSanitizer prevents OS-provided CID values from changing the naming structure.
+var cidSanitizer = strings.NewReplacer("(", "_", ")", "_", "=", "_")
+
+// sanitizeCIDValue returns a value that is safe to serialize in a naming node.
+func sanitizeCIDValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "unknown"
+	}
+	return cidSanitizer.Replace(v)
+}
+
+// buildCIDNode creates the Oracle Net client identifier nested under CONNECT_DATA.
+func buildCIDNode() naming.Node {
+	return naming.Node{
+		Name: "CID",
+		Children: []naming.Node{
+			{Name: "PROGRAM", Value: sanitizeCIDValue(common.ProgramName)},
+			{Name: "HOST", Value: sanitizeCIDValue(common.HostName)},
+			{Name: "USER", Value: sanitizeCIDValue(common.UserName)},
+		},
+	}
+}
+
+// cachedCIDNode is initialized once when this package is loaded from the
+// process metadata initialized by common. Connection attempts reuse this
+// immutable process-level CID node.
+var cachedCIDNode = buildCIDNode()
+
+const (
+	maxRedirectCount = 4
+	maxResendCount   = 4
+)
+
+// newNetworkSession creates a new networkSession instance
+func newNetworkSession() *networkSession {
+	return &networkSession{
+		connected:   false,
+		isBreak:     false,
+		isReset:     false,
+		breakPosted: false,
+		sndDatapkt:  &dataPacket{},
+		rcvDatapkt:  &dataPacket{},
+		controlPkt:  &controlPacket{},
+		byteOrder:   driverCommon.BIG_ENDIAN,
+	}
+}
+
+// GetRemoteAddress returns the connected remote network address when it is
+// available, or an empty string otherwise.
+func (ns *networkSession) GetRemoteAddress() string {
+	remoteAddr := ns.getRemoteTCPAddr()
+	if remoteAddr == nil {
+		return ""
+	}
+	return remoteAddr.IP.String()
+}
+
+// GetRemotePort returns the connected remote network port when it is
+// available, or 0 otherwise.
+func (ns *networkSession) GetRemotePort() int {
+	remoteAddr := ns.getRemoteTCPAddr()
+	if remoteAddr == nil {
+		return 0
+	}
+	return remoteAddr.Port
+}
+
+func (ns *networkSession) getRemoteTCPAddr() *net.TCPAddr {
+	type remoteAddrProvider interface {
+		RemoteAddr() net.Addr
+	}
+	adapter, ok := ns.ntAdapter.(remoteAddrProvider)
+	if !ok {
+		return nil
+	}
+	return remoteTCPAddrFromConn(adapter.RemoteAddr())
+}
+
+func remoteTCPAddrFromConn(remoteAddr net.Addr) *net.TCPAddr {
+	if remoteAddr == nil {
+		return nil
+	}
+	tcpAddr, ok := remoteAddr.(*net.TCPAddr)
+	if !ok {
+		return nil
+	}
+	return tcpAddr
+}
+
+// transportConnect establishes the transport-level connection
+func (ns *networkSession) transportConnect(ctx context.Context, address transport.Address) error {
+	if address.Protocol == driverCommon.ProtocolTCP && (address.HTTPSProxy != "" || ns.sAtts.nt.HttpsProxy != "") {
+		return common.NewOracleError(oracleErrors.HTTPSProxyRequiresTCPS, nil)
+	}
+	if ns.ntAdapter == nil {
+		if address.Protocol == driverCommon.ProtocolTCP {
+			ns.ntAdapter = transport.NewNTTCP(ns.sAtts.nt, TCP_DEFAULT_PORT)
+		} else if address.Protocol == driverCommon.ProtocolTCPS {
+			ns.ntAdapter = transport.NewNTTCPS(ns.sAtts.nt)
+		}
+	}
+	err := ns.ntAdapter.Connect(ctx, address)
+	if err != nil {
+		// Only transport connection failures can mean that an endpoint is down.
+		// Oracle Net, TLS, and authentication failures happen later and do not
+		// reach this point. When a proxy is configured, the failure may belong
+		// to the proxy rather than the database endpoint, so do not cache the
+		// database address as down.
+		proxyConfigured := address.HTTPSProxy != "" || ns.sAtts.nt.HttpsProxy != ""
+		if !proxyConfigured && isDownHostError(ctx, err) {
+			key := address.ResolvedIP
+			if key == "" {
+				key = address.Host
+			}
+			naming.MarkDownHost(key)
+		}
+		return err
+	}
+	//initializes sndDatapkt with SDU size
+	ns.sndBuf = make([]byte, ns.sAtts.sdu)
+	ns.rcvBuf = make([]byte, ns.sAtts.sdu)
+
+	err = ns.sndDatapkt.marshal(ns.sndBuf, ns.sAtts, 0)
+	if err != nil {
+		return err
+	}
+	ns.rcvDatapkt = &dataPacket{}
+	return nil
+}
+
+// isDownHostError identifies transport failures that indicate a host or its
+// route is currently unavailable. A refusal is deliberately excluded: it
+// proves that the host responded, even when no listener is available there.
+func isDownHostError(ctx context.Context, err error) bool {
+	// The TCP adapter translates a caller deadline into an Oracle CtxTimeout
+	// error. Check both the context and the error before considering timeout
+	// errors below, so a caller giving up does not penalize a healthy endpoint.
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+
+	if errors.Is(err, syscall.EHOSTDOWN) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+
+	var timeoutCause common.CtxTimeoutCauseError
+	if errors.As(err, &timeoutCause) {
+		return true
+	}
+
+	var sqlErr oracleErrors.SQLError
+	if errors.As(err, &sqlErr) && sqlErr.ErrorCode() == string(oracleErrors.CtxTimeout) {
+		return true
+	}
+
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (ns *networkSession) handleAccept(ctx context.Context, p *acceptPacket) error {
+	if ns.sAtts.version < TNS_VERSION_MINIMUM {
+		err := ns.Disconnect(ctx, 0)
+		if err != nil {
+			return err
+		}
+		return common.NewOracleError(oracleErrors.InvalidNetworkContextExpectedValue, nil, "TNS version", "NSPTAC", ns.sAtts.version, TNS_VERSION_MINIMUM)
+	}
+
+	if ns.sAtts.version >= TNS_VERSION_MIN_DATA_FLAGS {
+		// sanity
+		if len(p.buf) < NSPACFL2+4 { // we gonna read an Uint32
+			msg := fmt.Sprintf("Unexpected buffer length (%d) in accept packet", len(p.buf))
+			common.Odl.Warn(msg)
+			return common.NewOracleError(oracleErrors.InvalidNetworkContextExpectedLength, nil, "packet", "NSPTAC", len(p.buf), NSPACFL2+4)
+		}
+		acceptFlag2 := binary.BigEndian.Uint32(p.buf[NSPACFL2:])
+		ns.endOfRequestSupport = (acceptFlag2&TNS_ACCEPT_FLAG_HAS_END_OF_REQUEST != 0)
+		ns.supportsFastAuth = (acceptFlag2&TNS_ACCEPT_FLAG_FAST_AUTH != 0)
+	}
+
+	tlsadapter, ok := ns.ntAdapter.(interface {
+		VerifyPostAcceptDNMatch() error
+		Clear()
+	})
+	if ok {
+		if err := tlsadapter.VerifyPostAcceptDNMatch(); err != nil {
+			return err
+		}
+		tlsadapter.Clear()
+	}
+	ns.connected = true
+	ns.cData = nil
+	ns.sndBuf = make([]byte, ns.sAtts.sdu)
+	ns.rcvBuf = make([]byte, ns.sAtts.sdu)
+	ns.controlPkt = &controlPacket{}
+	err := ns.sndDatapkt.marshal(ns.sndBuf, ns.sAtts, 0)
+	if err != nil {
+		ns.Disconnect(ctx, 0)
+		return err
+	}
+	// The server sets NSINAREQUIRED in an ACCEPT flag when Advanced Networking is required.
+	if (p.flag0|p.flag1)&NSINAREQUIRED != 0 {
+		return common.NewOracleError(oracleErrors.UnsupportedFeature, nil,
+			"Native Network Encryption and Data Integrity")
+	}
+	return nil
+}
+
+// refuseArgs collects the placeholder values needed to format the
+// localized message for a specific ORA code.
+func (ns *networkSession) refuseArgs(errCode string, address transport.Address) ([]any, error) {
+	// Parse ns.cData to extract service_name, host, port
+	cDataStr := string(ns.cData)
+	cDataNode, err := naming.Parse(cDataStr)
+	if err != nil {
+		return nil, err
+	}
+	switch errCode {
+	case "12514":
+		serviceName, err := cDataNode.GetValue("DESCRIPTION/CONNECT_DATA/SERVICE_NAME")
+		if err != nil {
+			return nil, err
+		}
+		return []any{serviceName, address.Host, address.Port, ns.sAtts.nt.Connectionid}, nil
+	case "12520":
+		serverType, err := cDataNode.GetValue("DESCRIPTION/CONNECT_DATA/SERVER")
+		if err != nil {
+			return nil, err
+		}
+		serviceName, err := cDataNode.GetValue("DESCRIPTION/CONNECT_DATA/SERVICE_NAME")
+		if err != nil {
+			return nil, err
+		}
+		return []any{serverType, serviceName, address.Host, address.Port, ns.sAtts.nt.Connectionid}, nil
+	case "12521":
+		instanceName, err := cDataNode.GetValue("DESCRIPTION/CONNECT_DATA/INSTANCE_NAME")
+		if err != nil {
+			return nil, err
+		}
+		serviceName, err := cDataNode.GetValue("DESCRIPTION/CONNECT_DATA/SERVICE_NAME")
+		if err != nil {
+			return nil, err
+		}
+		return []any{instanceName, serviceName, address.Host, address.Port, ns.sAtts.nt.Connectionid}, nil
+	case "12505":
+		sid, err := cDataNode.GetValue("DESCRIPTION/CONNECT_DATA/SID")
+		if err != nil {
+			return nil, err
+		}
+		return []any{sid, address.Host, address.Port, ns.sAtts.nt.Connectionid}, nil
+	default:
+		return nil, nil
+	}
+}
+func (ns *networkSession) handleRefuse(ctx context.Context, p *refusePacket, address transport.Address) error {
+	if p.overflow {
+		_, err := ns.recvPacket(ctx)
+		if err != nil {
+			common.Odl.Error("An error occurred while receiving packet", "error", err)
+			return err
+		}
+		p.dataBuf = string(ns.rcvDatapkt.buf[ns.rcvDatapkt.offset:ns.rcvDatapkt.len])
+	}
+	refuseNode, err := naming.Parse(p.dataBuf)
+	if err != nil {
+		return common.NewOracleError(oracleErrors.RefuseDataParseFailed, err)
+	}
+	errCode, err := refuseNode.GetValue("DESCRIPTION/ERR")
+	if err != nil {
+		return err
+	}
+	mappedCode, ok := oracleErrors.OracleRefuseErrorCodes[errCode]
+	if !ok {
+		return common.NewOracleError(oracleErrors.ConnectionRefusedDetail, nil, errCode, p.userReason, p.systemReason)
+	}
+
+	args, err := ns.refuseArgs(errCode, address)
+	if err != nil {
+		return err
+	}
+	return common.NewOracleError(mappedCode, nil, args...)
+}
+
+func (ns *networkSession) handleRedirect(ctx context.Context, p *redirectPacket, address transport.Address) error {
+	ns.redirectCount++
+	if ns.redirectCount > maxRedirectCount {
+		return common.NewOracleError(oracleErrors.NetworkRetryLimitExceeded, nil, "redirects", maxRedirectCount)
+	}
+	if p.overflow {
+		if _, err := ns.recvPacket(ctx); err != nil {
+			return err
+		}
+		p.dataBuf = ns.rcvDatapkt.buf[ns.rcvDatapkt.offset:ns.rcvDatapkt.len]
+	}
+	var addrStr string
+	var redirectConnectData []byte
+	if (p.hdr.flags & byte(NSPFRDS)) != 0 {
+		parts := bytes.Split(p.dataBuf, []byte{0})
+		if len(parts) > 0 {
+			addrStr = string(parts[0])
+		}
+		if len(parts) > 1 {
+			redirectConnectData = parts[1]
+		}
+	} else {
+		addrStr = string(p.dataBuf)
+		redirectConnectData = ns.cData
+	}
+	redirAddressNode, err := naming.Parse(addrStr)
+	if err != nil {
+		return err
+	}
+	oldhostname := address.Hostname
+	redirCtx, err := naming.ExtractConnectionContext(redirAddressNode)
+	if err != nil {
+		return err
+	}
+	iter := naming.NewConnectionIterator(ctx, redirAddressNode, redirCtx)
+
+	if iter.HasNext() {
+		redirOption := iter.Next()
+		redirOption.Address.OriginHost = oldhostname
+		hostToBeUsed := redirOption.Address.Host
+		if redirOption.Address.ResolvedIP != "" {
+			hostToBeUsed = redirOption.Address.ResolvedIP
+		}
+		newAddress := transport.Address{
+			Address: naming.Address{
+				Host:           hostToBeUsed,
+				Port:           redirOption.Address.Port,
+				Protocol:       redirOption.Address.Protocol,
+				HTTPSProxy:     address.HTTPSProxy,
+				HTTPSProxyPort: address.HTTPSProxyPort,
+				OriginHost:     oldhostname,
+				ResolvedIP:     redirOption.Address.ResolvedIP,
+			},
+			Hostname:       redirOption.Address.Host,
+			HTTPSProxy:     address.HTTPSProxy,
+			HTTPSProxyPort: address.HTTPSProxyPort,
+		}
+		ns.ntAdapter.Disconnect()
+		ns.connected = false
+		err = ns.transportConnect(ctx, newAddress)
+		if err != nil {
+			return err
+		}
+		ns.connected = true
+		connectPkt := &connectPacket{}
+		//initializes sndDatapkt with SDU size
+		ns.sndBuf = make([]byte, ns.sAtts.sdu)
+		ns.sndDatapkt.marshal(ns.sndBuf, ns.sAtts, 0)
+		connectPkt.marshal(redirectConnectData, ns.sAtts, NSPFRDR)
+		err = ns.sendConnect(ctx, connectPkt)
+		if err != nil {
+			return err
+		}
+		return nil // continue the loop
+	}
+	return common.NewOracleError(oracleErrors.RedirectAddressMissing, nil)
+}
+
+func (ns *networkSession) handleResend(ctx context.Context, p *resendPacket, connectPkt *connectPacket) error {
+	if p.hdr.flags&NSPFSRN != 0 {
+		tlsAdapter, ok := ns.ntAdapter.(interface{ TLSReneg() })
+		/*
+			Oracle uses that flag on resend packets (NSPTRS) to tell the client
+			"please renegotiate the TLS session" essentially a server-side TLS renegotiation request.
+			In normal operation it should only come back when you're connected over TCPS, because there's
+			nothing to renegotiate on plain TCP. However, since the packet header is remote-controlled,
+			a hostile listener could flip the bit even on a TCP session, which is why we now treat it as
+			an error when there's no TLS-capable adapter behind the session.
+		*/
+		if !ok {
+			return common.NewOracleError(oracleErrors.TLSRenegotiationUnsupported, nil)
+		}
+		tlsAdapter.TLSReneg()
+	}
+	err := ns.sendConnect(ctx, connectPkt)
+	if err != nil {
+		ns.Disconnect(ctx, 0)
+		return err
+	}
+	return nil // continue the loop
+}
+
+func (ns *networkSession) connect(ctx context.Context, address transport.Address) error {
+	var err error
+	err = ns.transportConnect(ctx, address)
+	if err != nil {
+		return err
+	}
+	connectPkt := &connectPacket{}
+	connectPkt.marshal(ns.cData, ns.sAtts, NO_HEADER_FLAGS)
+	err = ns.sendConnect(ctx, connectPkt)
+	if err != nil {
+		if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+			return disconnectErr
+		}
+		return err
+	}
+	for {
+		pkt, err := ns.recvPacket(ctx)
+		if err != nil {
+			if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+				return disconnectErr
+			}
+			return err
+		}
+		switch p := pkt.(type) {
+		case *acceptPacket:
+			err = ns.handleAccept(ctx, p)
+			if err != nil {
+				if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+					return disconnectErr
+				}
+				return err
+			}
+			return nil
+		case *refusePacket:
+			err = ns.handleRefuse(ctx, p, address)
+			if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+				return disconnectErr
+			}
+			return err
+		case *redirectPacket:
+			err = ns.handleRedirect(ctx, p, address)
+			if err != nil {
+				if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+					return disconnectErr
+				}
+				return err
+			}
+		case *resendPacket:
+			ns.resendCount++
+			if ns.resendCount > maxResendCount {
+				if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+					return disconnectErr
+				}
+				return common.NewOracleError(oracleErrors.NetworkRetryLimitExceeded, nil, "resends", maxResendCount)
+			}
+			err = ns.handleResend(ctx, p, connectPkt)
+			if err != nil {
+				if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+					return disconnectErr
+				}
+				return err
+			}
+		default:
+			if disconnectErr := ns.Disconnect(ctx, 0); disconnectErr != nil {
+				return disconnectErr
+			}
+			return common.NewOracleError(oracleErrors.UnexpectedConnectResponse, nil)
+		}
+	}
+}
+func ConnectToOption(ctx context.Context, option *naming.ConnectionOption) (driverCommon.NetworkSession, error) {
+	return ConnectToOptionWithConnectionID(ctx, option, "")
+}
+func ConnectToOptionWithConnectionID(ctx context.Context, option *naming.ConnectionOption, connectionID string) (driverCommon.NetworkSession, error) {
+	ns := newNetworkSession()
+	addressOption := option.Address
+	description := option.Description
+
+	portToBeUsed := addressOption.Port
+	if addressOption.Port == 0 {
+		common.Odl.Fine("no port specified, fall-back to default", "port", TCP_DEFAULT_PORT)
+		portToBeUsed = TCP_DEFAULT_PORT
+	}
+
+	ns.sAtts = newSessionAtts(connectionID)
+	if description != nil {
+		ns.sAtts.setFrom(description)
+	}
+	err := ns.sAtts.prepare(addressOption.Protocol)
+	if err != nil {
+		return nil, err
+	}
+	connectStr := option.ConnectString
+	root, err := naming.Parse(connectStr)
+	if err != nil {
+		return nil, err
+	}
+	connectData, err := root.GetNode("DESCRIPTION/CONNECT_DATA")
+	if err != nil {
+		root.Children = append(root.Children, naming.Node{Name: "CONNECT_DATA"})
+		connectData = &root.Children[len(root.Children)-1]
+	}
+	connectData.Children = append(connectData.Children, cachedCIDNode)
+	connIDNode := naming.Node{Name: "CONNECTION_ID", Value: ns.sAtts.nt.Connectionid}
+	connectData.Children = append(connectData.Children, connIDNode)
+	newConnectStr := root.ToString()
+	ns.cData = []byte(newConnectStr)
+
+	hostToBeUsed := addressOption.Host
+	if addressOption.ResolvedIP != "" {
+		hostToBeUsed = addressOption.ResolvedIP
+	}
+	address := transport.Address{
+		Address: naming.Address{
+			Host:           hostToBeUsed,
+			Port:           portToBeUsed,
+			Protocol:       addressOption.Protocol,
+			ResolvedIP:     addressOption.ResolvedIP,
+			HTTPSProxy:     addressOption.HTTPSProxy,
+			HTTPSProxyPort: addressOption.HTTPSProxyPort,
+		},
+		Hostname:       addressOption.Host,
+		HTTPSProxy:     addressOption.HTTPSProxy,
+		HTTPSProxyPort: addressOption.HTTPSProxyPort,
+	}
+
+	err = ns.connect(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	return ns, nil
+
+}
+
+// SendConnect sends the NSPTCN connect packet
+func (ns *networkSession) sendConnect(ctx context.Context, connectPkt *connectPacket) error {
+
+	err := ns.SendPacket(ctx, connectPkt.buf)
+	if err != nil {
+		return err
+	}
+	if connectPkt.overflow {
+		err = ns.Send(ctx, connectPkt.connectData, 0, connectPkt.connectDataLen)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recvPacket receives a packet from the network and returns its unmarshaled struct
+func (ns *networkSession) recvPacket(ctx context.Context) (any, error) {
+	// Handle pending packet from inband notification check
+	if ns.pendingPacket != nil {
+		buf := ns.pendingPacket
+		ns.pendingPacket = nil
+		hdr := &header{}
+		err := hdr.unmarshal(buf, ns.sAtts, nil)
+		if err != nil {
+			return nil, err
+		}
+		return ns.processPacket(buf, hdr)
+	}
+
+	if ns.sndDatapkt.offset > NSPDADAT { /* Flush any data left in send buffer */
+		err := ns.sndDatapkt.Prepare2Send(0, ns.sAtts)
+		if err != nil {
+			return nil, err
+		}
+		err = ns.SendPacket(ctx, ns.sndDatapkt.buf[:ns.sndDatapkt.offset])
+		if err != nil {
+			return nil, err
+		}
+		ns.sndDatapkt.Reset()
+	}
+	const PACKET_HEADER_SIZE = 8
+	var packetLen int
+	//read packet header first
+	n, err := ns.ntAdapter.Receive(ctx, ns.rcvBuf, PACKET_HEADER_SIZE)
+	if err != nil {
+		return nil, err
+	}
+	// get packetLen
+	if ns.sAtts.largeSDU {
+		packetLen = int(binary.BigEndian.Uint32(ns.rcvBuf[0:4]))
+	} else {
+		packetLen = int(binary.BigEndian.Uint16(ns.rcvBuf[0:2]))
+	}
+
+	if packetLen < PACKET_HEADER_SIZE || packetLen > len(ns.rcvBuf) {
+		return nil, common.NewOracleError(oracleErrors.InvalidNetworkLength, nil, "packet", packetLen)
+	}
+	bodyLen := packetLen - PACKET_HEADER_SIZE
+	if bodyLen > 0 {
+		n, err = ns.ntAdapter.Receive(ctx, ns.rcvBuf[PACKET_HEADER_SIZE:packetLen], bodyLen)
+		if err != nil {
+			return nil, err
+		}
+		if n != bodyLen {
+			return nil, common.NewOracleError(oracleErrors.InvalidNetworkExpectedLength, nil, "packet body", n, bodyLen)
+		}
+	}
+	buf := ns.rcvBuf[:packetLen]
+
+	common.Odl.PacketDump(buf[0:packetLen])
+
+	hdr := &header{}
+	err = hdr.unmarshal(buf, ns.sAtts, nil)
+	if err != nil {
+		return nil, err
+	}
+	packet, err := ns.processPacket(buf, hdr)
+	if err != nil {
+		return nil, err
+	}
+
+	// Handle reset when break is received and reset has not yet been received.
+	if hdr.typ == NSPTMK && ns.isBreak && !ns.isReset {
+		common.Odl.Fine("Received break packet from server")
+		if ns.resetInProgress {
+			// Reset is already draining packets until NIQRMARK is received.
+			// Return this marker to the Reset loop instead of recursively
+			// starting another Reset.
+			return packet, nil
+		}
+		if err := ns.Reset(ctx); err != nil {
+			return nil, err
+		}
+		return ns.recvPacket(ctx)
+	}
+
+	return packet, nil
+}
+
+// processPacket processes a packet and returns its unmarshaled struct
+func (ns *networkSession) processPacket(buf []byte, hdr *header) (any, error) {
+	var packet packetUnmarshaller
+	switch hdr.typ {
+	case NSPTAC:
+		packet = &acceptPacket{}
+	case NSPTRF:
+		packet = &refusePacket{}
+	case NSPTRD:
+		packet = &redirectPacket{}
+	case NSPTRS:
+		packet = &resendPacket{}
+	case NSPTMK:
+		packet = &markerPacket{}
+	case NSPTCNL:
+		packet = ns.controlPkt
+	// NSPTDA is an Oracle Net DATA packet; its payload begins at NSPDADAT.
+	case NSPTDA:
+		if int(hdr.packetLength) < NSPDADAT {
+			return nil, common.NewOracleError(oracleErrors.InvalidNetworkContextExpectedLength, nil, "packet", "NSPTDA", hdr.packetLength, NSPDADAT)
+		}
+		flags := binary.BigEndian.Uint16(buf[NSPDAFLG:])
+		if ns.sAtts.networkCompressionEnabled && flags&NSPDAFCMP != 0 {
+			// NSPDAFCMP applies only to the payload; keep the wire header intact.
+			header := append([]byte(nil), buf[:NSPDADAT]...)
+			payload := buf[NSPDADAT:]
+			var r io.ReadCloser
+			var err error
+			PrintPacket(payload, 0, len(payload))
+			if ns.sAtts.firstRecvCompressedPacket {
+				// Oracle Net uses zlib Z_SYNC_FLUSH framing: the first packet has a
+				// zlib wrapper and later packets use raw DEFLATE.
+				r, err = zlib.NewReader(bytes.NewReader(payload))
+				ns.sAtts.firstRecvCompressedPacket = false
+			} else {
+				r = flate.NewReader(bytes.NewReader(payload))
+			}
+			if err != nil {
+				common.Odl.Error("failed to initialize network decompression", "algorithm", "zlib", "error", err, "payload-length", len(payload))
+				return nil, common.NewOracleError(oracleErrors.NetworkDecompressionFailed, err, "zlib")
+			}
+			decompressed, err := io.ReadAll(r)
+			closeErr := r.Close()
+			syncFlush := bytes.HasSuffix(payload, []byte{0, 0, 0xff, 0xff})
+			// Oracle Net packets end a continuing zlib/DEFLATE stream with a
+			// SYNC_FLUSH marker, not a final stream marker. Go reports
+			// io.ErrUnexpectedEOF for that valid packet boundary. Any other
+			// unexpected EOF is a truncated packet.
+			if err != nil && (!errors.Is(err, io.ErrUnexpectedEOF) || !syncFlush) {
+				common.Odl.Error("failed to decompress network packet", "algorithm", "zlib", "error", err, "payload-length", len(payload), "sync-flush", syncFlush)
+				return nil, common.NewOracleError(oracleErrors.NetworkDecompressionFailed, err, "zlib")
+			}
+			if closeErr != nil && (!errors.Is(closeErr, io.ErrUnexpectedEOF) || !syncFlush) {
+				common.Odl.Error("failed to close network decompressor", "algorithm", "zlib", "error", closeErr, "payload-length", len(payload), "sync-flush", syncFlush)
+				return nil, common.NewOracleError(oracleErrors.NetworkDecompressionFailed, closeErr, "zlib")
+			}
+			buf = append(header, decompressed...)
+			// The payload size changed, so update the packet length and remove its compression flag
+			// before the normal data-packet unmarshal path reads the packet.
+			if ns.sAtts.largeSDU {
+				binary.BigEndian.PutUint32(buf[:4], uint32(len(buf)))
+			} else {
+				binary.BigEndian.PutUint16(buf[:2], uint16(len(buf)))
+			}
+			binary.BigEndian.PutUint16(buf[NSPDAFLG:], flags&^NSPDAFCMP)
+			hdr.unmarshal(buf, ns.sAtts, nil)
+		}
+		packet = ns.rcvDatapkt
+	default:
+		return nil, common.NewOracleError(oracleErrors.InvalidNetworkValue, nil, "packet type", hdr.typ)
+	}
+	err := packet.unmarshal(buf, ns.sAtts, hdr)
+	if err != nil {
+		return nil, err
+	}
+	if hdr.typ == NSPTMK {
+		p := packet.(*markerPacket)
+		common.Odl.Finest("marker packet received", "marker-type", p.markerType, "data", p.data)
+		switch p.markerType {
+		case NSPMKTD0:
+			ns.isBreak = true
+		case NSPMKTD1:
+			ns.isBreak = true
+			if p.data == NIQRMARK {
+				ns.isReset = true
+			}
+		}
+	}
+	return packet, nil
+}
+
+// SendPacket sends a packet with optional compression
+func (ns *networkSession) SendPacket(ctx context.Context, buf []byte) error {
+	PrintPacket(buf, 0, len(buf))
+	if len(buf) < PACKET_HEADER_SIZE {
+		return common.NewOracleError(oracleErrors.InvalidNetworkExpectedLength, nil, "packet buffer", len(buf), PACKET_HEADER_SIZE)
+	}
+	if ns.sAtts.networkCompressionEnabled && len(buf) > ns.sAtts.networkCompressionThreshold && buf[4] == NSPTDA {
+		if len(buf) < NSPDADAT {
+			return common.NewOracleError(oracleErrors.InvalidNetworkContextExpectedLength, nil, "packet", "NSPTDA", len(buf), NSPDADAT)
+		}
+		// Only data-packet payloads above the negotiated threshold may be compressed.
+		header := append([]byte(nil), buf[:NSPDADAT]...)
+		payload := buf[NSPDADAT:]
+		var (
+			compressed bytes.Buffer
+			err        error
+		)
+		if ns.sAtts.firstSendCompressedPacket {
+			// Start the stream with zlib framing; later packets use raw DEFLATE.
+			zw, zErr := zlib.NewWriterLevel(&compressed, zlib.DefaultCompression)
+			if zErr != nil {
+				common.Odl.Error("failed to initialize network compression", "algorithm", "zlib", "error", zErr, "payload-length", len(payload))
+				return zErr
+			}
+			if _, err = zw.Write(payload); err == nil {
+				err = zw.Flush()
+			}
+		} else {
+			fw, fErr := flate.NewWriter(&compressed, flate.DefaultCompression)
+			if fErr != nil {
+				common.Odl.Error("failed to initialize network compression", "algorithm", "deflate", "error", fErr, "payload-length", len(payload))
+				return fErr
+			}
+			if _, err = fw.Write(payload); err == nil {
+				err = fw.Flush()
+			}
+		}
+
+		if err != nil {
+			common.Odl.Error("failed to compress network packet", "algorithm", "zlib", "error", err, "payload-length", len(payload))
+			return common.NewOracleError(oracleErrors.NetworkCompressionFailed, err, "zlib")
+		}
+		compressedBytes := compressed.Bytes()
+		if len(compressedBytes) < len(payload) {
+			// Use compression only if it makes the payload smaller.
+			if ns.sAtts.firstSendCompressedPacket {
+				ns.sAtts.firstSendCompressedPacket = false
+			}
+			buf = append(header, compressedBytes...)
+			// Mark the data flags as compressed, then publish the new length.
+			flags := binary.BigEndian.Uint16(buf[NSPDAFLG:])
+			binary.BigEndian.PutUint16(buf[NSPDAFLG:], flags|NSPDAFCMP)
+			if ns.sAtts.largeSDU {
+				binary.BigEndian.PutUint32(buf[:4], uint32(len(buf)))
+			} else {
+				binary.BigEndian.PutUint16(buf[:2], uint16(len(buf)))
+			}
+		}
+	}
+	return ns.ntAdapter.Send(ctx, buf)
+}
+
+// Send transmits the provided user data (userBuf) starting from the given offset for the specified length.
+// It handles breaking the data into packets if necessary, using the send data packet (sndDatapkt) for buffering.
+func (ns *networkSession) Send(ctx context.Context, userBuf []byte, offset, len int) error {
+	if ns.isBreak {
+		return nil
+	}
+	if len <= 0 {
+		return nil
+	}
+	bytesCopied := 0
+	// Check if the current send packet has available space (offset < BufLen) to accommodate more data
+	// without needing to send the packet immediately. If true, fill the buffer with as much user data
+	// as possible, update lengths and offsets, and continue processing any remaining data in subsequent iterations.
+	if ns.sndDatapkt.offset < ns.sndDatapkt.bufLen {
+		bytesCopied = ns.sndDatapkt.FillBuf(userBuf, offset, len)
+		len -= bytesCopied
+		offset += bytesCopied
+	}
+	for len > 0 {
+		err := ns.sndDatapkt.Prepare2Send(0, ns.sAtts)
+		if err != nil {
+			return err
+		}
+		err = ns.SendPacket(ctx, ns.sndDatapkt.buf)
+		ns.sndDatapkt.Reset()
+		if err != nil {
+			return err
+		}
+		if ns.isBreak {
+			return nil
+		}
+		bytesCopied = ns.sndDatapkt.FillBuf(userBuf, offset, len)
+		len -= bytesCopied
+		offset += bytesCopied
+	}
+	return nil
+}
+
+// Reset resets the connection
+func (ns *networkSession) Reset(ctx context.Context) error {
+	if ns.resetInProgress {
+		return nil
+	}
+	ns.resetInProgress = true
+	defer func() {
+		ns.resetInProgress = false
+	}()
+
+	var markerPkt = &markerPacket{}
+	if ns.breakPosted {
+		err := markerPkt.marshal(nil, ns.sAtts, NIQBMARK)
+		if err != nil {
+			return err
+		}
+		err = ns.SendPacket(ctx, markerPkt.buf)
+		if err != nil {
+			return err
+		}
+		ns.breakPosted = false
+	}
+	err := markerPkt.marshal(nil, ns.sAtts, NIQRMARK)
+	if err != nil {
+		return err
+	}
+	err = ns.SendPacket(ctx, markerPkt.buf)
+	common.Odl.Fine("Reset packet sent")
+	if err != nil {
+		common.Odl.Error("An error occurred while sending reset", "error", err)
+		return err
+	}
+	for !ns.isReset {
+		_, err := ns.recvPacket(ctx)
+		if err != nil {
+			common.Odl.Error("An error occurred while receiving packet", "error", err)
+			return err
+		}
+		common.Odl.Fine("Packet received", "isReset", ns.isReset)
+	}
+	//reset sndDatapkt
+	ns.sndDatapkt.Reset()
+	ns.rcvDatapkt.offset = NSPDADAT
+	ns.rcvDatapkt.len = ns.rcvDatapkt.offset
+	//set break/reset as false
+	ns.isBreak = false
+	ns.isReset = false
+	common.Odl.Fine("End of break-reset")
+	return nil
+}
+
+// Disconnect
+func (ns *networkSession) Disconnect(ctx context.Context, flags int) error {
+	if !ns.connected {
+		if ns.ntAdapter != nil {
+			if cleaner, ok := ns.ntAdapter.(interface{ Clear() }); ok {
+				cleaner.Clear()
+			}
+			disconnectErr := ns.ntAdapter.Disconnect()
+			ns.ntAdapter = nil
+			return disconnectErr
+		}
+		return nil
+	}
+	ns.connected = false
+	var err error
+	if flags&driverCommon.NSFIMM == 0 {
+		if prepareErr := ns.sndDatapkt.Prepare2Send(NSPDAFEOF, ns.sAtts); prepareErr != nil {
+			err = prepareErr
+		} else if sendErr := ns.SendPacket(ctx, ns.sndDatapkt.buf); sendErr != nil {
+			err = sendErr
+		}
+	}
+	if cleaner, ok := ns.ntAdapter.(interface{ Clear() }); ok {
+		cleaner.Clear()
+	}
+	disconnectErr := ns.ntAdapter.Disconnect()
+	ns.ntAdapter = nil
+	if err != nil {
+		return err
+	}
+	return disconnectErr
+}
+
+func (ns *networkSession) CheckInbandNotification() bool {
+	// Control packet already read
+	if ns.controlPkt.errno != 0 {
+		if ns.controlPkt.isNotification {
+			ns.controlPkt.Clear() //reset
+			return true
+		}
+		ns.controlPkt.Clear() //reset
+		return false
+
+	}
+	// Short timeout for header
+	ctxHeader, cancelHeader := context.WithTimeout(common.BackgroundContext, 50*time.Microsecond)
+	defer cancelHeader()
+	// Read header
+	n, err := ns.ntAdapter.Receive(ctxHeader, ns.rcvBuf, PACKET_HEADER_SIZE)
+	if err != nil || n != PACKET_HEADER_SIZE {
+		return false // Timeout
+	}
+	// Get packet length
+	var packetLen int
+	if ns.sAtts.largeSDU {
+		packetLen = int(binary.BigEndian.Uint32(ns.rcvBuf[0:4]))
+	} else {
+		packetLen = int(binary.BigEndian.Uint16(ns.rcvBuf[0:2]))
+	}
+
+	// Longer timeout for body to avoid inconsistent state
+	bodyLen := packetLen - PACKET_HEADER_SIZE
+	if bodyLen > 0 {
+		ctxBody, cancelBody := context.WithTimeout(common.BackgroundContext, 10*time.Second)
+		defer cancelBody()
+		n, errBody := ns.ntAdapter.Receive(ctxBody, ns.rcvBuf[PACKET_HEADER_SIZE:], bodyLen)
+		if errBody != nil || n < bodyLen {
+			return false
+		}
+	}
+
+	// Full packet; unmarshal header
+	buf := ns.rcvBuf[:packetLen]
+	hdr := &header{}
+	if err := hdr.unmarshal(buf, ns.sAtts, nil); err != nil {
+		return false
+	}
+
+	if hdr.typ == NSPTCNL {
+		ns.controlPkt.unmarshal(buf, ns.sAtts, hdr)
+		if ns.controlPkt.isNotification {
+			ns.controlPkt.Clear() //reset
+			return true
+		}
+		ns.controlPkt.Clear()
+		return false
+	} else {
+		// Push back
+		ns.pendingPacket = make([]byte, packetLen)
+		copy(ns.pendingPacket, buf)
+		return false
+	}
+}
+func PrintPacket(buf []byte, offset, length int) {
+
+}
