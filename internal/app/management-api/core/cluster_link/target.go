@@ -112,3 +112,18 @@ func FindCluster(clusters []store.RemoteClusterWithDetail, name string) *store.R
 
 	return nil
 }
+
+// FindClusterByUUID returns the managed cluster with the given ClusterUUID, or nil.
+func FindClusterByUUID(clusters []store.RemoteClusterWithDetail, uuid string) *store.RemoteClusterWithDetail {
+	if uuid == "" {
+		return nil
+	}
+
+	for i := range clusters {
+		if clusters[i].ClusterUUID == uuid {
+			return &clusters[i]
+		}
+	}
+
+	return nil
+}

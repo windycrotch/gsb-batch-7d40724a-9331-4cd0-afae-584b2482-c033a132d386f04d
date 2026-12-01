@@ -1,10 +1,9 @@
 package v1
 
 import (
-	"fmt"
+	"context"
 	"net/http"
 	"net/url"
-	"strings"
 
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -13,71 +12,83 @@ import (
 	"github.com/canonical/microcloud-cluster-manager/internal/pkg/types"
 )
 
-// deleteClusterLinkWithTargetCleanup removes the target-side counterpart of a cluster link, then the link itself.
-func deleteClusterLinkWithTargetCleanup(rc types.RouteConfig, r *http.Request, clusters []store.RemoteClusterWithDetail, sourceName string, linkName string) error {
-	source := cluster_link.FindCluster(clusters, sourceName)
-	if source == nil {
-		return api.StatusErrorf(http.StatusNotFound, "Remote cluster %q not found", sourceName)
-	}
+// httpClusterLinkCleanupBackend adapts the management-api cluster-connector transport to the
+// cluster_link.CleanupBackend interface used by the convergent deletion coordinator. The session
+// credentials are captured from the leading request; the coordinator runs the cleanup with a detached
+// context so cancelling the inbound request does not abort an already issued peer cleanup.
+type httpClusterLinkCleanupBackend struct {
+	rc          types.RouteConfig
+	credentials memberSessionCredentials
+}
 
-	// Step 1: load the source link and fail early if the source deletion would fail anyway.
+// newHTTPClusterLinkCleanupBackend builds the cleanup backend for a delete request.
+func newHTTPClusterLinkCleanupBackend(rc types.RouteConfig, r *http.Request) *httpClusterLinkCleanupBackend {
+	return &httpClusterLinkCleanupBackend{
+		rc:          rc,
+		credentials: sessionCredentialsFromContext(r.Context()),
+	}
+}
+
+// GetClusterLink loads one link from the source cluster through its connector tunnel.
+func (b *httpClusterLinkCleanupBackend) GetClusterLink(ctx context.Context, source store.RemoteClusterWithDetail, linkName string) (api.ClusterLink, error) {
 	var link api.ClusterLink
-	err := requestClusterMember(rc, r, http.MethodGet, *source, clusterLinksConnectorPath(source.Name, linkName), &link, cluster_link.MaxResponseBytes)
+	err := requestClusterMemberContext(ctx, b.rc, b.credentials, http.MethodGet, source, clusterLinksConnectorPath(source.Name, linkName), &link, cluster_link.MaxResponseBytes)
 	if err != nil {
-		return err
-	}
-	if len(link.UsedBy) > 0 {
-		return api.StatusErrorf(http.StatusConflict, "Cluster link %q on cluster %q is in use", linkName, source.Name)
+		return api.ClusterLink{}, err
 	}
 
-	if !cluster_link.ClusterLinkTypeSupportsTargetCleanup(link.Type) {
-		return api.StatusErrorf(http.StatusBadRequest, "Target cleanup is supported only for %s and %s cluster links", api.ClusterLinkTypeBidirectional, api.ClusterLinkTypeUnidirectional)
-	}
-
-	// Step 2: resolve the target cluster from the UUID recorded on the link.
-	target := findClusterByUUID(clusters, link.Config["volatile.uuid"])
-	if target == nil || target.Name == source.Name {
-		return api.StatusErrorf(http.StatusConflict, "Could not identify the target cluster for link %q on cluster %q. Retry later or delete the source link separately", linkName, source.Name)
-	}
-
-	// Step 3: remove the target-side counterpart.
-	if strings.EqualFold(link.Type, api.ClusterLinkTypeBidirectional) {
-		err = deleteReverseClusterLink(rc, r, *source, *target)
-	} else {
-		err = deleteClusterLinkIdentity(rc, r, *source, *target)
-	}
-	if err != nil {
-		return fmt.Errorf("Target cleanup on cluster %q failed before source deletion: %w", target.Name, err)
-	}
-
-	// Step 4: delete the source link.
-	err = requestClusterMember(rc, r, http.MethodDelete, *source, clusterLinksConnectorPath(source.Name, linkName), nil, cluster_link.MaxResponseBytes)
-	if err != nil {
-		return fmt.Errorf("Target cleanup on cluster %q completed, but deletion of source link %q on cluster %q failed: %w", target.Name, linkName, source.Name, err)
-	}
-
-	return nil
+	return link, nil
 }
 
-// findClusterByUUID returns the managed cluster with the given UUID, or nil.
+// DeleteClusterLink deletes the link on the source cluster through its connector tunnel.
+func (b *httpClusterLinkCleanupBackend) DeleteClusterLink(ctx context.Context, source store.RemoteClusterWithDetail, linkName string) error {
+	return requestClusterMemberContext(ctx, b.rc, b.credentials, http.MethodDelete, source, clusterLinksConnectorPath(source.Name, linkName), nil, cluster_link.MaxResponseBytes)
+}
+
+// CleanupReverseLink removes the bidirectional reverse link on the target that points back at the source.
+func (b *httpClusterLinkCleanupBackend) CleanupReverseLink(ctx context.Context, source, target store.RemoteClusterWithDetail) error {
+	return deleteReverseClusterLinkCtx(ctx, b.rc, b.credentials, source, target)
+}
+
+// CleanupLinkIdentity removes the TLS cluster-link identity of the source cluster registered on the target.
+func (b *httpClusterLinkCleanupBackend) CleanupLinkIdentity(ctx context.Context, source, target store.RemoteClusterWithDetail) error {
+	return deleteClusterLinkIdentityCtx(ctx, b.rc, b.credentials, source, target)
+}
+
+// deleteClusterLinkWithTargetCleanup is the request-scoped entry point retained for compatibility with
+// existing callers and tests. The convergent behavior lives in cluster_link.DeletionManager; this wrapper
+// drives the same coordinator with the credentials of the given request.
+func deleteClusterLinkWithTargetCleanup(rc types.RouteConfig, r *http.Request, clusters []store.RemoteClusterWithDetail, sourceName string, linkName string) error {
+	backend := newHTTPClusterLinkCleanupBackend(rc, r)
+	return cluster_link.DefaultDeletionManager.Delete(r.Context(), cluster_link.DeleteInput{
+		SourceName: sourceName,
+		LinkName:   linkName,
+		Clusters:   clusters,
+		Backend:    backend,
+	})
+}
+
+// findClusterByUUID returns the managed cluster with the given UUID, or nil. It is retained as the
+// request-package-local helper used by the cleanup flow before target resolution moved to the core package.
 func findClusterByUUID(clusters []store.RemoteClusterWithDetail, uuid string) *store.RemoteClusterWithDetail {
-	if uuid == "" {
-		return nil
-	}
-
-	for i := range clusters {
-		if clusters[i].ClusterUUID == uuid {
-			return &clusters[i]
-		}
-	}
-
-	return nil
+	return cluster_link.FindClusterByUUID(clusters, uuid)
 }
 
-// deleteReverseClusterLink deletes the bidirectional link on the target that points back at the source, if any.
+// deleteReverseClusterLink is the original request-scoped form of deleteReverseClusterLinkCtx.
 func deleteReverseClusterLink(rc types.RouteConfig, r *http.Request, source store.RemoteClusterWithDetail, target store.RemoteClusterWithDetail) error {
+	return deleteReverseClusterLinkCtx(r.Context(), rc, sessionCredentialsFromContext(r.Context()), source, target)
+}
+
+// deleteClusterLinkIdentity is the original request-scoped form of deleteClusterLinkIdentityCtx.
+func deleteClusterLinkIdentity(rc types.RouteConfig, r *http.Request, source store.RemoteClusterWithDetail, target store.RemoteClusterWithDetail) error {
+	return deleteClusterLinkIdentityCtx(r.Context(), rc, sessionCredentialsFromContext(r.Context()), source, target)
+}
+
+// deleteReverseClusterLinkCtx deletes the bidirectional link on the target that points back at the source, if any.
+// A 404 on the reverse link deletion is treated as already cleaned up.
+func deleteReverseClusterLinkCtx(ctx context.Context, rc types.RouteConfig, credentials memberSessionCredentials, source store.RemoteClusterWithDetail, target store.RemoteClusterWithDetail) error {
 	var links []api.ClusterLink
-	err := requestClusterMember(rc, r, http.MethodGet, target, clusterLinksConnectorPath(target.Name), &links, cluster_link.MaxResponseBytes)
+	err := requestClusterMemberContext(ctx, rc, credentials, http.MethodGet, target, clusterLinksConnectorPath(target.Name), &links, cluster_link.MaxResponseBytes)
 	if err != nil {
 		return err
 	}
@@ -90,7 +101,7 @@ func deleteReverseClusterLink(rc types.RouteConfig, r *http.Request, source stor
 		return nil
 	}
 
-	err = requestClusterMember(rc, r, http.MethodDelete, target, clusterLinksConnectorPath(target.Name, reverseLink.Name), nil, cluster_link.MaxResponseBytes)
+	err = requestClusterMemberContext(ctx, rc, credentials, http.MethodDelete, target, clusterLinksConnectorPath(target.Name, reverseLink.Name), nil, cluster_link.MaxResponseBytes)
 	if api.StatusErrorCheck(err, http.StatusNotFound) {
 		return nil
 	}
@@ -98,10 +109,11 @@ func deleteReverseClusterLink(rc types.RouteConfig, r *http.Request, source stor
 	return err
 }
 
-// deleteClusterLinkIdentity deletes the TLS identity of the source cluster on the target, if any.
-func deleteClusterLinkIdentity(rc types.RouteConfig, r *http.Request, source store.RemoteClusterWithDetail, target store.RemoteClusterWithDetail) error {
+// deleteClusterLinkIdentityCtx deletes the TLS identity of the source cluster on the target, if any. A 404 on the
+// identity deletion is treated as already cleaned up.
+func deleteClusterLinkIdentityCtx(ctx context.Context, rc types.RouteConfig, credentials memberSessionCredentials, source store.RemoteClusterWithDetail, target store.RemoteClusterWithDetail) error {
 	var sourceInfo api.Server
-	err := requestClusterMember(rc, r, http.MethodGet, source, "/info", &sourceInfo, cluster_link.MaxResponseBytes)
+	err := requestClusterMemberContext(ctx, rc, credentials, http.MethodGet, source, "/info", &sourceInfo, cluster_link.MaxResponseBytes)
 	if err != nil {
 		return err
 	}
@@ -118,7 +130,7 @@ func deleteClusterLinkIdentity(rc types.RouteConfig, r *http.Request, source sto
 	}
 
 	var identities []api.Identity
-	err = requestClusterMember(rc, r, http.MethodGet, target, "/auth/identities", &identities, cluster_link.MaxResponseBytes)
+	err = requestClusterMemberContext(ctx, rc, credentials, http.MethodGet, target, "/auth/identities", &identities, cluster_link.MaxResponseBytes)
 	if err != nil {
 		return err
 	}
@@ -128,7 +140,7 @@ func deleteClusterLinkIdentity(rc types.RouteConfig, r *http.Request, source sto
 		return nil
 	}
 
-	err = requestClusterMember(rc, r, http.MethodDelete, target, "/auth/identities/tls/"+url.PathEscape(identity.Identifier), nil, cluster_link.MaxResponseBytes)
+	err = requestClusterMemberContext(ctx, rc, credentials, http.MethodDelete, target, "/auth/identities/tls/"+url.PathEscape(identity.Identifier), nil, cluster_link.MaxResponseBytes)
 	if api.StatusErrorCheck(err, http.StatusNotFound) {
 		return nil
 	}

@@ -387,12 +387,33 @@ func remoteClusterIdentityPut(rc types.RouteConfig) types.EndpointHandler {
 	}
 }
 
+// memberSessionCredentials is the session-credential subset required to authenticate a request to a
+// cluster connector member. *auth.SessionCredentialsProvider implements it; tests supply a stub.
+type memberSessionCredentials interface {
+	GetAccessToken() (string, error)
+	GetUserSecret() (string, error)
+	RefreshSessionTokens(ctx context.Context) (string, error)
+}
+
+// sessionCredentialsFromContext extracts the session credentials installed by the auth middleware.
+func sessionCredentialsFromContext(ctx context.Context) memberSessionCredentials {
+	credentials, _ := ctx.Value(auth.SessionCredentialsProviderKey).(memberSessionCredentials)
+	return credentials
+}
+
 // requestClusterMember sends a request without a body for the given remote cluster to the cluster connector member
 // holding its tunnel and decodes the metadata of the response into target, unless target is nil. A response larger
 // than maxResponseBytes is rejected, unless maxResponseBytes is zero. A non-2xx response is returned as an error
 // carrying the upstream status code.
 func requestClusterMember(rc types.RouteConfig, r *http.Request, method string, cluster store.RemoteClusterWithDetail, clusterConnectorPath string, target any, maxResponseBytes int64) error {
-	resp, err := sendToClusterMember(rc, r, method, cluster.Name, cluster.TunnelManagerMemberURL, clusterConnectorPath, nil)
+	return requestClusterMemberContext(r.Context(), rc, sessionCredentialsFromContext(r.Context()), method, cluster, clusterConnectorPath, target, maxResponseBytes)
+}
+
+// requestClusterMemberContext is the context- and credentials-aware form of requestClusterMember. It is used by
+// the coordinated cluster-link cleanup so the run can continue with a detached context after the inbound request
+// was cancelled.
+func requestClusterMemberContext(ctx context.Context, rc types.RouteConfig, credentials memberSessionCredentials, method string, cluster store.RemoteClusterWithDetail, clusterConnectorPath string, target any, maxResponseBytes int64) error {
+	resp, err := sendToClusterMemberContext(ctx, rc, credentials, method, cluster.Name, cluster.TunnelManagerMemberURL, clusterConnectorPath, nil, "")
 	if err != nil {
 		return err
 	}
@@ -535,6 +556,11 @@ func getClusterMemberURL(ctx context.Context, rc types.RouteConfig, remoteCluste
 // tunnel, at the given member URL. Requests without side effects are retried once with refreshed session tokens after
 // a 401 or 403 response. The caller must close the body of the returned response.
 func sendToClusterMember(rc types.RouteConfig, r *http.Request, method string, remoteClusterName string, memberURL string, clusterConnectorPath string, body []byte) (*http.Response, error) {
+	return sendToClusterMemberContext(r.Context(), rc, sessionCredentialsFromContext(r.Context()), method, remoteClusterName, memberURL, clusterConnectorPath, body, r.Header.Get("Content-Type"))
+}
+
+// sendToClusterMemberContext is the context- and credentials-aware form of sendToClusterMember.
+func sendToClusterMemberContext(ctx context.Context, rc types.RouteConfig, credentials memberSessionCredentials, method string, remoteClusterName string, memberURL string, clusterConnectorPath string, body []byte, contentType string) (*http.Response, error) {
 	if memberURL == "" {
 		return nil, api.StatusErrorf(http.StatusBadRequest, "remote cluster %q does not have an active tunnel", remoteClusterName)
 	}
@@ -545,22 +571,21 @@ func sendToClusterMember(rc types.RouteConfig, r *http.Request, method string, r
 	}
 	reqURL := memberURL + clusterConnectorPath
 
-	sessionProvider, ok := r.Context().Value(auth.SessionCredentialsProviderKey).(*auth.SessionCredentialsProvider)
-	if !ok {
-		return nil, api.StatusErrorf(http.StatusInternalServerError, "failed to get session credentials provider from the request context")
+	if credentials == nil {
+		return nil, api.StatusErrorf(http.StatusInternalServerError, "failed to get session credentials from the request context")
 	}
 
-	accessToken, err := sessionProvider.GetAccessToken()
+	accessToken, err := credentials.GetAccessToken()
 	if err != nil {
 		return nil, api.StatusErrorf(http.StatusInternalServerError, "failed to get access token: %v", err)
 	}
 
-	userSecret, err := sessionProvider.GetUserSecret()
+	userSecret, err := credentials.GetUserSecret()
 	if err != nil {
 		return nil, api.StatusErrorf(http.StatusInternalServerError, "failed to get user secret: %v", err)
 	}
 
-	resp, err := sendInternalRequest(r, method, accessToken, userSecret, reqURL, rc, body)
+	resp, err := sendInternalRequestContext(ctx, method, accessToken, userSecret, reqURL, rc, body, contentType)
 	if err != nil {
 		return nil, err
 	}
@@ -572,7 +597,7 @@ func sendToClusterMember(rc types.RouteConfig, r *http.Request, method string, r
 	if needsTokenRefresh {
 		refreshCtx, cancelRefresh := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancelRefresh()
-		accessToken, err = sessionProvider.RefreshSessionTokens(refreshCtx)
+		accessToken, err = credentials.RefreshSessionTokens(refreshCtx)
 		if err != nil {
 			return nil, api.StatusErrorf(http.StatusInternalServerError, "failed to refresh access token: %v", err)
 		}
@@ -582,7 +607,7 @@ func sendToClusterMember(rc types.RouteConfig, r *http.Request, method string, r
 			logger.Log.Warnw("Failed to close response body before retry", "error", err)
 		}
 
-		resp, err = sendInternalRequest(r, method, accessToken, userSecret, reqURL, rc, body)
+		resp, err = sendInternalRequestContext(ctx, method, accessToken, userSecret, reqURL, rc, body, contentType)
 		if err != nil {
 			return nil, api.StatusErrorf(http.StatusInternalServerError, "failed to send request after token refresh: %v", err)
 		}
@@ -592,12 +617,16 @@ func sendToClusterMember(rc types.RouteConfig, r *http.Request, method string, r
 }
 
 func sendInternalRequest(r *http.Request, method string, accessToken string, userSecret string, reqURL string, rc types.RouteConfig, body []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(r.Context(), method, reqURL, bytes.NewReader(body))
+	return sendInternalRequestContext(r.Context(), method, accessToken, userSecret, reqURL, rc, body, r.Header.Get("Content-Type"))
+}
+
+func sendInternalRequestContext(ctx context.Context, method string, accessToken string, userSecret string, reqURL string, rc types.RouteConfig, body []byte, contentType string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 
-	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
 

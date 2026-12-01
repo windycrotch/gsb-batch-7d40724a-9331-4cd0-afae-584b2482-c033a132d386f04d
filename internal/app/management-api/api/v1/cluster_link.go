@@ -68,7 +68,7 @@ func clusterLinksGet(rc types.RouteConfig) types.EndpointHandler {
 			return response.SmartError(err).Render(w, r)
 		}
 
-		clusters, err := loadRemoteClusters(rc, r)
+		clusters, err := remoteClustersLoader(rc, r)
 		if err != nil {
 			return response.SmartError(err).Render(w, r)
 		}
@@ -167,12 +167,21 @@ func clusterLinkDelete(rc types.RouteConfig) types.EndpointHandler {
 			return forwardToRemoteClusterConnector(rc, w, r, clusterName, clusterLinksConnectorPath(clusterName, clusterLinkName))
 		}
 
-		clusters, err := loadRemoteClusters(rc, r)
+		clusters, err := remoteClustersLoader(rc, r)
 		if err != nil {
 			return response.SmartError(err).Render(w, r)
 		}
 
-		err = deleteClusterLinkWithTargetCleanup(rc, r, clusters, clusterName, clusterLinkName)
+		// The coordinator makes the cleanup convergent: concurrent deletes of the same link coalesce onto
+		// one peer cleanup, peer 404 is treated as done, other peer errors keep the source link, and a
+		// cancelled request leaves the operation running so a retry continues it.
+		backend := newHTTPClusterLinkCleanupBackend(rc, r)
+		err = cluster_link.DefaultDeletionManager.Delete(r.Context(), cluster_link.DeleteInput{
+			SourceName: clusterName,
+			LinkName:   clusterLinkName,
+			Clusters:   clusters,
+			Backend:    backend,
+		})
 		if err != nil {
 			return response.SmartError(err).Render(w, r)
 		}
@@ -180,6 +189,11 @@ func clusterLinkDelete(rc types.RouteConfig) types.EndpointHandler {
 		return response.EmptySyncResponse.Render(w, r)
 	}
 }
+
+// remoteClustersLoader loads all managed clusters with their tunnel details. It is indirection over
+// loadRemoteClusters so handler tests can supply in-memory clusters with local tunnel stubs without a
+// database; production wiring is unchanged.
+var remoteClustersLoader = loadRemoteClusters
 
 // loadRemoteClusters returns all managed clusters with their tunnel details.
 func loadRemoteClusters(rc types.RouteConfig, r *http.Request) ([]store.RemoteClusterWithDetail, error) {

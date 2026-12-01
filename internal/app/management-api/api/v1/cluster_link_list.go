@@ -37,7 +37,11 @@ func listClusterLinks(rc types.RouteConfig, r *http.Request, clusters []store.Re
 	if err != nil {
 		list.Errors = append(list.Errors, models.ClusterLinkError{Cluster: source.Name, Error: clusterLinkErrorMessage(err)})
 	} else {
-		list.ClusterLinks = cluster_link.ResolveLinks(source.Name, links, cluster_link.NewTargetIndex(clusters))
+		resolved := cluster_link.ResolveLinks(source.Name, links, cluster_link.NewTargetIndex(clusters))
+		// A link with a cleanupTarget deletion in progress is still present on the source until the final
+		// delete step; omit it so the list never presents a link being deleted as available. The response
+		// structure is unchanged.
+		list.ClusterLinks = cluster_link.FilterActiveDeletions(resolved, cluster_link.DefaultDeletionManager)
 	}
 	return list, nil
 }
@@ -127,6 +131,11 @@ func listAllClusterLinks(rc types.RouteConfig, r *http.Request, clusters []store
 
 		list.ClusterLinks = append(list.ClusterLinks, cluster_link.ResolveLinks(source.Name, results[index].links, targets)...)
 	}
+
+	// Hide links whose cleanupTarget deletion is still in progress in any cluster. This does not change the
+	// list response structure: in-progress entries are omitted, and they reappear only if the deletion
+	// failed and the source link was kept.
+	list.ClusterLinks = cluster_link.FilterActiveDeletions(list.ClusterLinks, cluster_link.DefaultDeletionManager)
 
 	return list
 }
