@@ -214,4 +214,6 @@ func SetRules(rules []CustomRule) {
 	defer customRulesMu.Unlock()
 	customRules = slices.Clone(rules)
 	rebuildRulesIndexLocked()
+	// Invalidate cached synthetic blocks produced under the old rule set.
+	bumpPolicyEpoch()
 }

@@ -1,7 +1,7 @@
 /*
 File:    process_upstream.go
-Version: 1.34.0
-Last Updated: 30-Nov-2026 09:53 CET
+Version: 1.35.0
+Last Updated: 02-Dec-2026
 
 Description:
   Upstream exchange stage for the sdproxy resolution pipeline — the cache-miss
@@ -9,6 +9,10 @@ Description:
   SingleFlight coalescing, outbound exchange, post-response checks, and reply write.
 
 Changes:
+  1.35.0 - [SECURITY/FIX] Included the resolved client group in the singleflight
+           key so concurrent misses for different groups never coalesce, and
+           recover a leader panic into an error so every waiter fails cleanly
+           instead of hanging or re-panicking (no half-finished cache write).
   1.34.0 - [OPTIMIZE/DEDUP] Wired `qc.cacheSynth`, `isConsensusFailureAddr`,
            `qc.enforceResponseChecks`, `qc.stripUnsignedRRSIG`, `qc.sortAnswers`,
            `qc.runPostFilters`, and `hasNullIPAnswer`.
@@ -125,12 +129,23 @@ func (qc *queryCtx) serveFromUpstream() {
 	}
 
 	sfKey := buildSFKey(qc.qNameTrimmed, qc.q.Qtype, qc.q.Qclass, qc.route.routeIdx,
-		qc.cacheKey.DoBit, qc.r.CheckingDisabled, qc.bypassGlobal, qc.bypassPolicies, qc.route.bypassLocal, qc.r.RecursionDesired, sfClientName, qc.cacheKey.ECS)
+		qc.cacheKey.DoBit, qc.r.CheckingDisabled, qc.bypassGlobal, qc.bypassPolicies, qc.route.bypassLocal, qc.r.RecursionDesired, sfClientName, qc.clientGroup, qc.cacheKey.ECS)
 
 	didUpstream := false
-	v, sfErr, shared := sfGroup.Do(sfKey, func() (any, error) {
+	v, sfErr, shared := sfGroup.Do(sfKey, func() (res any, err error) {
 		didUpstream = true
 		IncrUpstreamCall()
+
+		// A panic inside the leader must resolve to a failure for *every*
+		// waiter instead of propagating through singleflight (which would
+		// re-panic in the waiters and bypass their failure answer). Nothing
+		// is cached on this path, so no half-finished entry can leak.
+		defer func() {
+			if rec := recover(); rec != nil {
+				res = nil
+				err = fmt.Errorf("upstream resolution aborted: %v", rec)
+			}
+		}()
 
 		ctx, cancel := newUpstreamCtx()
 		defer cancel()

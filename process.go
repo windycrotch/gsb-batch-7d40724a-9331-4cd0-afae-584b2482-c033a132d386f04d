@@ -1,12 +1,18 @@
 /*
 File:    process.go
-Version: 3.159.0
-Last Updated: 30-Nov-2026 10:00 CET
+Version: 3.160.0
+Last Updated: 02-Dec-2026
 
 Description:
   Master orchestrator for the sdproxy per-query DNS resolution pipeline.
 
 Changes:
+  3.160.0 - [SECURITY/FIX] Moved alias-chain resolution into the deterministic
+            `resolveClientIdentity` (bounded hops + cycle detection, strict
+            forced-route precedence) so identity, routing, rules, parental
+            checks and cache partitioning always observe one client group;
+            custom-rule and parental blocks now write synthetic answers into
+            that group's cache partition (policy-epoch tagged).
   3.159.0 - [OPTIMIZE/DEDUP] Assembled `queryCtx` immediately after routing so
             parental, policy-exit, and strict-PTR stages share `queryCtx`
             methods (`hasParentalIdentity`, `checkParentalTarget`,
@@ -43,21 +49,6 @@ func recordBlockMsgStats(resp *dns.Msg, qNameTrimmed string) {
 	IncrReturnCode(resp.Rcode, hasNullIPAnswer(resp))
 	if resp.Rcode == dns.RcodeNameError && qNameTrimmed != "" {
 		IncrNXDomain(qNameTrimmed)
-	}
-}
-
-func mergeClientRouteAttrs(dst *ParsedRoute, src ParsedRoute) {
-	if dst.Upstream == "" && src.Upstream != "" && !dst.HasRcode {
-		dst.Upstream = src.Upstream
-	}
-	if !dst.HasRcode && src.HasRcode {
-		dst.HasRcode, dst.Rcode = true, src.Rcode
-	}
-	if !dst.BypassLocal && src.BypassLocal {
-		dst.BypassLocal = true
-	}
-	if !dst.BypassGlobal && src.BypassGlobal {
-		dst.BypassGlobal = true
 	}
 }
 
@@ -171,75 +162,48 @@ func ProcessDNS(w dns.ResponseWriter, r *dns.Msg, clientIP, protocol, sni, path 
 	}
 
 	protoEndpoint := formatProtoEndpoint(protocol, localPort, path)
-	clientNameLower := strings.ToLower(clientName)
 	sniLower := strings.ToLower(sni)
 	pathLower := strings.ToLower(path)
-	clientID := appendClientEDNS(buildClientID(clientIP, clientName, clientAddr), ecsAddr, ecsPrefix, ednsMAC)
+	initialClientID := appendClientEDNS(buildClientID(clientIP, clientName, clientAddr), ecsAddr, ecsPrefix, ednsMAC)
 
 	// ── 1. Security & Admission ───────────────────────────────────────────
-	if enforceSecurityGuards(w, r, q, originalQNameTrimmed, clientIP, clientAddr, clientMAC, ednsMAC, clientName, clientID, protocol, protoEndpoint) {
+	if enforceSecurityGuards(w, r, q, originalQNameTrimmed, clientIP, clientAddr, clientMAC, ednsMAC, clientName, initialClientID, protocol, protoEndpoint) {
 		return
 	}
 
 	// ── 1.5 DDR interception ──────────────────────────────────────────────
-	if handleDDR(w, r, q, originalQNameTrimmed, clientIP, clientID, protocol, protoEndpoint) {
+	if handleDDR(w, r, q, originalQNameTrimmed, clientIP, initialClientID, protocol, protoEndpoint) {
 		return
 	}
 
-	sk, clientGroup := ResolveStateKeyAndGroup(clientMAC, ednsMAC, clientIP, clientAddr, ecsAddr, ecsPrefix, clientName, clientNameLower, sni, sniLower, path, pathLower, localPort)
-	clientRoute, clientRouteMatched, routeOriginType := resolveClientRoute(clientMAC, ednsMAC, clientIP, clientAddr, ecsAddr, ecsPrefix, clientNameLower, sniLower, pathLower, localPort)
-	bypassGlobal := clientRouteMatched && clientRoute.BypassGlobal
-
-	for hop := 0; hop < 3 && clientRouteMatched && clientRoute.ClientName != "" && clientRoute.ClientName != clientName; hop++ {
-		clientName = clientRoute.ClientName
-		clientNameLower = strings.ToLower(clientName)
-		clientID = appendClientEDNS(buildClientID(clientIP, clientName, clientAddr), ecsAddr, ecsPrefix, ednsMAC)
-		sk, clientGroup = ResolveStateKeyAndGroup(clientMAC, ednsMAC, clientIP, clientAddr, ecsAddr, ecsPrefix, clientName, clientNameLower, sni, sniLower, path, pathLower, localPort)
-
-		var (
-			crNext   ParsedRoute
-			okNext   bool
-			origNext string
-		)
-		if crFull, okFull, origFull := resolveClientRoute(clientMAC, ednsMAC, clientIP, clientAddr, ecsAddr, ecsPrefix, clientNameLower, sniLower, pathLower, localPort); okFull && strings.Contains(origFull, "CLIENT-NAME") {
-			crNext, okNext, origNext = crFull, true, origFull
-		}
-		if !okNext && hasClientNameRoutes {
-			if cnRoute, cnOK := clientNameRoutes[clientNameLower]; cnOK {
-				crNext, okNext, origNext = cnRoute, true, "CLIENT-NAME"
-			}
-		}
-		if !okNext {
-			break
-		}
-
-		if crNext.Force && (!clientRoute.Force || strings.Contains(origNext, "CLIENT-NAME")) {
-			nextName := crNext.ClientName
-			if nextName == "" {
-				crNext.ClientName = clientName
-			}
-			mergeClientRouteAttrs(&crNext, clientRoute)
-			clientRoute, clientRouteMatched, routeOriginType = crNext, true, origNext
-			bypassGlobal = clientRoute.BypassGlobal
-			if nextName != "" && nextName != clientName {
-				continue
-			}
-			break
-		}
-
-		if !clientRoute.Force {
-			mergeClientRouteAttrs(&clientRoute, crNext)
-			bypassGlobal = clientRoute.BypassGlobal
-			if crNext.ClientName != "" && crNext.ClientName != clientName {
-				clientRoute.ClientName = crNext.ClientName
-				continue
-			}
-		} else if clientRoute.Upstream == "" && crNext.Upstream != "" && !clientRoute.HasRcode {
-			clientRoute.Upstream = crNext.Upstream
-		}
-		bypassGlobal = clientRoute.BypassGlobal
-		break
-	}
+	// ── 1.6 Identity resolution & alias-chain convergence ─────────────────
+	// A single deterministic resolution produces the effective client name,
+	// parental/custom-rule group, state key and merged client route. Bounded
+	// hops plus cycle detection guarantee that aliases converge to one stable
+	// identity, so every subsequent stage (routing, rules, parental checks,
+	// cache partitioning, interception) refers to the same client group.
+	identity := resolveClientIdentity(
+		clientMAC, ednsMAC, clientIP, clientAddr, ecsAddr, ecsPrefix,
+		clientName, sni, sniLower, path, pathLower, localPort,
+	)
+	var (
+		sk                 string
+		clientGroup        string
+		clientNameLower    string
+		clientID           string
+		clientRoute        ParsedRoute
+		clientRouteMatched bool
+		routeOriginType    string
+		bypassGlobal       bool
+	)
+	clientName = identity.clientName
+	clientNameLower = identity.clientNameLower
+	clientID = identity.clientID
+	sk, clientGroup = identity.sk, identity.clientGroup
+	clientRoute = identity.route
+	clientRouteMatched = identity.routeMatched
+	routeOriginType = identity.routeOrigin
+	bypassGlobal = identity.bypassGlobal
 
 	if clientRouteMatched && clientRoute.Upstream == "" && clientGroup != "" && !clientRoute.HasRcode {
 		if grp, ok := cfg.Groups[clientGroup]; ok {
@@ -288,6 +252,11 @@ func ProcessDNS(w dns.ResponseWriter, r *dns.Msg, clientIP, protocol, sni, path 
 		RecordBlockEvent(clientIP, originalQNameTrimmed, reason)
 		if respondGlobalBlock(w, r, q.Qtype, syntheticTTL, false, protocol, protoEndpoint, clientIP, clientID, originalQName, qtypeName(q.Qtype), originalQNameTrimmed,
 			reason, "CUSTOM RULE BLOCK (LOG ONLY): "+reason, "CUSTOM RULE DROP", "CUSTOM RULE BLOCK (LOG ONLY)", "CUSTOM RULE BLOCK") {
+			// Cache the block under this client's group partition so repeated
+			// blocked queries converge on the same answer, while other groups
+			// querying the same name can never hit it.
+			interceptKey := buildInterceptionCacheKey(qNameTrimmed, q, r, doBit, clientName, clientGroup, routeIdxDefault, bypassGlobal, false, false)
+			cacheInterceptionBlock(interceptKey, r, q)
 			return
 		}
 	}
@@ -388,6 +357,11 @@ func ProcessDNS(w dns.ResponseWriter, r *dns.Msg, clientIP, protocol, sni, path 
 			if respondGlobalBlock(w, r, q.Qtype, blockTTL, false, protocol, protoEndpoint, clientIP, clientID, originalQName, qTypeDisp, originalQNameTrimmed,
 				"Parental ("+blockReason+")", "PARENTAL BLOCK (LOG ONLY): "+blockReason,
 				"PARENTAL DROP", "PARENTAL BLOCK (LOG ONLY)"+catStr, "PARENTAL BLOCK"+catStr) {
+				// Persist the parental block in the same group partition as the
+				// rest of this client's cache so subsequent queries are stable
+				// and cannot leak into another group's cache space.
+				interceptKey := buildInterceptionCacheKey(qc.qNameTrimmed, qc.q, qc.r, qc.doBit, qc.clientName, qc.clientGroup, qc.route.routeIdx, qc.bypassGlobal, qc.bypassPolicies, qc.route.bypassLocal)
+				cacheInterceptionBlock(interceptKey, qc.r, qc.q)
 				return
 			}
 		}

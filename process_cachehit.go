@@ -40,6 +40,7 @@ func (qc *queryCtx) deriveCacheKey() {
 	qc.cacheKey = DNSCacheKey{
 		Name:             qc.qNameTrimmed,
 		ClientName:       clientNameForCache,
+		ClientGroup:      qc.clientGroup,
 		ECS:              ecsForCache,
 		Qtype:            qc.q.Qtype,
 		Qclass:           qc.q.Qclass,

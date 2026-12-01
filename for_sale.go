@@ -168,6 +168,7 @@ type probeTargetParams struct {
 	routeIdx       uint16
 	clientID       string
 	clientName     string
+	clientGroup    string
 	cNameKey       string
 	ecsKey         string
 	clientAddr     netip.Addr
@@ -190,6 +191,7 @@ func (qc *queryCtx) probeParams() probeTargetParams {
 		routeIdx:       qc.route.routeIdx,
 		clientID:       qc.clientID,
 		clientName:     qc.clientName,
+		clientGroup:    qc.clientGroup,
 		cNameKey:       cNameKey,
 		ecsKey:         ecsKey,
 		clientAddr:     qc.clientAddr,
@@ -236,6 +238,7 @@ func (p probeTargetParams) tryMainCache(name string, qtype uint16, inspect func(
 		mainKey := DNSCacheKey{
 			Name:             name,
 			ClientName:       p.cNameKey,
+			ClientGroup:      p.clientGroup,
 			ECS:              p.ecsKey,
 			Qtype:            qtype,
 			Qclass:           dns.ClassINET,

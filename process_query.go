@@ -108,6 +108,47 @@ func (qc *queryCtx) cacheSynth(action int) {
 	msgPool.Put(synthMsg)
 }
 
+// buildInterceptionCacheKey derives the partition key for a synthetic policy
+// block *before* the normal routing/cache stages run. Custom-rule and parental
+// interceptions happen earlier than cache-key derivation, so they need an
+// equivalent key that still carries the resolved client group, the rewritten
+// query name and the current bypass flags. Because the key includes the group,
+// a block cached for one group can never be served to another group querying
+// the same domain.
+func buildInterceptionCacheKey(qNameTrimmed string, q dns.Question, r *dns.Msg, doBit bool, clientName, clientGroup string, routeIdx uint16, bypassGlobal, bypassPolicies, bypassLocal bool) DNSCacheKey {
+	// Interception blocks are always served by the synthetic route, so use the
+	// effective default group only to decide on client-name/ECS partitioning.
+	group := effectiveUpstreamGroup("")
+	clientNameForCache, ecsForCache := probeCacheKeyPartitions(group, clientName, netip.Addr{}, netip.Addr{}, netip.Prefix{})
+	return DNSCacheKey{
+		Name:             qNameTrimmed,
+		ClientName:       clientNameForCache,
+		ClientGroup:      clientGroup,
+		ECS:              ecsForCache,
+		Qtype:            q.Qtype,
+		Qclass:           q.Qclass,
+		RouteIdx:         routeIdx,
+		DoBit:            doBit || (group != nil && group.RequireDNSSECAD),
+		CdBit:            r.CheckingDisabled,
+		BypassGlobal:     bypassGlobal,
+		BypassPolicies:   bypassPolicies,
+		BypassLocal:      bypassLocal,
+		RecursionDesired: r.RecursionDesired,
+		PolicyEpoch:      currentPolicyEpoch(),
+	}
+}
+
+// cacheInterceptionBlock stores a synthetic block under the given partition
+// key when synthetic caching is enabled. Drops are never cached.
+func cacheInterceptionBlock(key DNSCacheKey, r *dns.Msg, q dns.Question) {
+	if !cacheSynthFlag || globalBlockAction == BlockActionDrop {
+		return
+	}
+	synthMsg := buildSynthCacheMsg(r, q, PolicyActionBlock)
+	CacheSetSynth(key, synthMsg)
+	msgPool.Put(synthMsg)
+}
+
 func (qc *queryCtx) checkBothQNames(fn func(string) bool) bool {
 	if qc.originalQNameTrimmed != qc.qNameTrimmed && fn(qc.originalQNameTrimmed) {
 		return true

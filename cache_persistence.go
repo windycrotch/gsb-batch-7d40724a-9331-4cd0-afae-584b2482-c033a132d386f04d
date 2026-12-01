@@ -43,7 +43,7 @@ import (
 	"time"
 )
 
-const cacheDiskVersion uint8 = 4
+const cacheDiskVersion uint8 = 5
 
 type cacheDiskRecord struct {
 	Version   uint8

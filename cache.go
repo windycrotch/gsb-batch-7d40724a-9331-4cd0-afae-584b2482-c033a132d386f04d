@@ -1,12 +1,16 @@
 /*
 File:    cache.go
-Version: 2.62.0 (Split)
-Last Updated: 01-Dec-2026 13:06 CET
+Version: 2.63.0 (Split)
+Last Updated: 02-Dec-2026
 Description:
   Sharded, non-blocking DNS cache core, maphash shard selector, sampled
   eviction, and background sweeper for sdproxy.
 
 Changes:
+  2.63.0 - [SECURITY/FIX] Partitioned cache entries by resolved `ClientGroup`
+           and tagged synthetic interception answers with a `PolicyEpoch`, so
+           the same domain can never cross-hit between client groups and stale
+           blocks become unreachable as soon as a rule or override changes.
   2.62.0 - [PERF/FIX] Replaced `prefetched` bool with `revalAfter` atomic timestamp
            (packing `cacheItem` into a single 64B cache line and enabling retry
            cooldowns), added `hasTTLBoundsConfig`, and guarded nil shards.
@@ -60,6 +64,7 @@ func hasTTLBoundsConfig() bool {
 type DNSCacheKey struct {
 	Name             string
 	ClientName       string
+	ClientGroup      string
 	ECS              string
 	Qtype            uint16
 	Qclass           uint16
@@ -70,6 +75,12 @@ type DNSCacheKey struct {
 	BypassPolicies   bool
 	BypassLocal      bool
 	RecursionDesired bool
+	// PolicyEpoch partitions synthetic interception answers (custom-rule and
+	// parental blocks). It is zero for ordinary upstream/local entries and set
+	// to the active policy generation on synthetic blocks, so advancing the
+	// epoch after a rule change makes every stale block unreachable in one
+	// step without touching normal cached answers.
+	PolicyEpoch uint64
 }
 
 // 64-byte single-cache-line layout on 64-bit targets.
@@ -185,6 +196,9 @@ func getShard(key DNSCacheKey) *cacheShard {
 	if key.ClientName != "" {
 		h ^= maphash.String(cacheHashSeed, key.ClientName) * 0x5bd1e9955bd1e995
 	}
+	if key.ClientGroup != "" {
+		h ^= maphash.String(cacheHashSeed, key.ClientGroup) * 0x27d4eb2f165667c5
+	}
 	if key.ECS != "" {
 		h ^= maphash.String(cacheHashSeed, key.ECS) * 0x9e3779b97f4a7c15
 	}
@@ -207,6 +221,11 @@ func getShard(key DNSCacheKey) *cacheShard {
 	}
 	if key.BypassLocal {
 		mix |= 1 << 53
+	}
+	if key.PolicyEpoch != 0 {
+		// Fold the policy generation into the shard selection as well so
+		// stale interception entries cannot collide with fresh ones.
+		h ^= key.PolicyEpoch*0x9e3779b185ebca87 + 0xc2b2ae3d27d4eb4f
 	}
 
 	h ^= mix

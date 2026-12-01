@@ -164,9 +164,9 @@ func appendClientEDNS(clientID string, ecsAddr netip.Addr, ecsPrefix netip.Prefi
 	return s
 }
 
-func buildSFKey(name string, qtype, qclass, routeIdx uint16, doBit, cdBit, bypassGlobal, bypassPolicies, bypassLocal, recursionDesired bool, clientName, ecs string) string {
+func buildSFKey(name string, qtype, qclass, routeIdx uint16, doBit, cdBit, bypassGlobal, bypassPolicies, bypassLocal, recursionDesired bool, clientName, clientGroup, ecs string) string {
 	var sb strings.Builder
-	sb.Grow(len(name) + 10 + len(clientName) + len(ecs))
+	sb.Grow(len(name) + 10 + len(clientName) + len(clientGroup) + len(ecs))
 
 	sb.WriteString(name)
 	sb.WriteByte(0)
@@ -199,6 +199,11 @@ func buildSFKey(name string, qtype, qclass, routeIdx uint16, doBit, cdBit, bypas
 	sb.WriteByte(flags)
 	sb.WriteByte(0)
 	sb.WriteString(clientName)
+	sb.WriteByte(0)
+	// Partition in-flight work by the resolved client group as well, so a
+	// miss for group A can never be coalesced onto a miss for group B even
+	// when both select the same upstream route.
+	sb.WriteString(clientGroup)
 	sb.WriteByte(0)
 	sb.WriteString(ecs)
 	return sb.String()

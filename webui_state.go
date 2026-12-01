@@ -100,6 +100,8 @@ func SetGroupOverride(name, mode string, durationMinutes int) string {
 	resultMode := v.Mode
 	groupOverrideMu.Unlock()
 	SaveGroupOverrides()
+	// Parental overrides feed interception decisions; drop stale cached blocks.
+	bumpPolicyEpoch()
 	return resultMode
 }
 
@@ -121,6 +123,8 @@ func expireGroupOverrides() {
 
 	if changed {
 		SaveGroupOverrides()
+		// Reverted overrides change interception outcomes; invalidate blocks.
+		bumpPolicyEpoch()
 	}
 }
 
