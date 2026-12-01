@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -118,8 +119,8 @@ func (s *RedisStore) Exists(ctx context.Context, key string) (bool, error) {
 //     reuse, and a cancel mid-request could skip it. Now the marker
 //     lands atomically with the detection.
 //
-// The claim VALUE is the wall-clock millisecond timestamp at which
-// the claim was first set (epoch ms as a string). On a collision
+// The claim VALUE is normally the wall-clock millisecond timestamp at
+// which the claim was first set (epoch ms as a string). On a collision
 // the script reads the stored timestamp and compares it to NOW
 // (passed in by Go to avoid Redis-side TIME drift) — within the
 // grace window we classify as racing rather than reuse. A
@@ -132,12 +133,23 @@ func (s *RedisStore) Exists(ctx context.Context, key string) (bool, error) {
 // branch — the rolling-deploy contract is "at least as strict
 // as before, never looser".
 //
+// A claim finalized after a TERMINAL upstream outcome (IdP rejected
+// the grant or returned an unusable token) carries the prefix
+// terminal: followed by its finalization epoch ms. The script checks
+// that prefix BEFORE the grace arithmetic: a terminal claim is a
+// definitively spent token, so a collision is strict reuse (and the
+// family is revoked atomically) no matter how fresh the marker is.
+// This closes the cross-state pollution where a client immediately
+// retried a token the IdP had already refused and received a
+// retryable 429 racing answer inside the grace window.
+//
 // KEYS[1] = family_revoked key
 // KEYS[2] = claim key (refresh token id)
 // ARGV[1] = claim TTL in milliseconds
 // ARGV[2] = family-revoke TTL in milliseconds (used only on stale reuse)
 // ARGV[3] = NOW (epoch ms, set by Go side)
 // ARGV[4] = grace window ms (0 = strict; every collision revokes family)
+// ARGV[5] = terminal-marker value prefix (terminalClaimPrefix)
 // Returns {familyRevoked, racing, alreadyClaimed} as integers in {0,1}.
 // At most one of the three is 1.
 var claimOrCheckFamilyScript = redis.NewScript(`
@@ -148,9 +160,15 @@ local ok = redis.call("SET", KEYS[2], ARGV[3], "NX", "PX", ARGV[1])
 if ok then
   return {0, 0, 0}
 end
+local cur = redis.call("GET", KEYS[2])
+local prefix = ARGV[5]
+if cur ~= false and prefix ~= "" and string.sub(cur, 1, #prefix) == prefix then
+  redis.call("SET", KEYS[1], "1", "PX", ARGV[2])
+  return {0, 0, 1}
+end
 local grace = tonumber(ARGV[4])
 if grace and grace > 0 then
-  local prior = tonumber(redis.call("GET", KEYS[2]))
+  local prior = tonumber(cur)
   local now = tonumber(ARGV[3])
   if prior and now and (now - prior) < grace then
     return {0, 1, 0}
@@ -159,6 +177,11 @@ end
 redis.call("SET", KEYS[1], "1", "PX", ARGV[2])
 return {0, 0, 1}
 `)
+
+// terminalClaimPrefix marks a claim slot whose guarded work ended in a
+// terminal upstream failure (see ClaimTerminalizer). The script matches
+// values carrying this prefix before applying the grace arithmetic.
+const terminalClaimPrefix = "terminal:"
 
 // ClaimOrCheckFamily implements replay.Store.ClaimOrCheckFamily. See the
 // interface doc for semantics. TTLs are truncated to millisecond
@@ -176,6 +199,7 @@ func (s *RedisStore) ClaimOrCheckFamily(ctx context.Context, familyKey, claimKey
 		familyMs,
 		nowMs,
 		graceMs,
+		terminalClaimPrefix,
 	).Result()
 	if err != nil {
 		return false, false, false, fmt.Errorf("redis eval: %w", err)
@@ -195,6 +219,23 @@ func (s *RedisStore) ClaimOrCheckFamily(ctx context.Context, familyKey, claimKey
 func (s *RedisStore) Release(ctx context.Context, key string) error {
 	if err := s.client.Del(ctx, s.k(key)).Err(); err != nil {
 		return fmt.Errorf("redis del: %w", err)
+	}
+	return nil
+}
+
+// FinalizeClaim implements ClaimTerminalizer. It overwrites the claim
+// slot with a non-numeric terminal marker (prefix terminalClaimPrefix)
+// and keeps the claim's protection horizon via ttl. The next
+// ClaimOrCheckFamily EVAL sees the prefix and classifies any collision
+// as strict reuse regardless of the grace window. The write is a single
+// unconditional SET; it only ever follows a claim the same handler
+// instance (or a peer) owns, so overwriting the value cannot steal a
+// fresh claim.
+func (s *RedisStore) FinalizeClaim(ctx context.Context, key string, ttl time.Duration) error {
+	ttlMs := max(ttl.Milliseconds(), 1)
+	value := terminalClaimPrefix + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	if err := s.client.Set(ctx, s.k(key), value, time.Duration(ttlMs)*time.Millisecond).Err(); err != nil {
+		return fmt.Errorf("redis finalize claim: %w", err)
 	}
 	return nil
 }

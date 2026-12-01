@@ -44,10 +44,14 @@ var ErrStoreFull = errors.New("replay memory store at capacity")
 
 // memoryEntry tracks both the expiry and the original set time of a
 // claim. setAt is only consulted by ClaimOrCheckFamily's grace-window
-// logic; for every other path expiresAt is what matters.
+// logic; for every other path expiresAt is what matters. terminal marks
+// a claim whose guarded work ended in a terminal upstream outcome: its
+// collisions are strict reuse even inside the grace window (see
+// ClaimTerminalizer).
 type memoryEntry struct {
 	expiresAt time.Time
 	setAt     time.Time
+	terminal  bool
 }
 
 // MemoryStore is a single-process Store. Entries expire lazily on read
@@ -158,7 +162,10 @@ func (s *MemoryStore) ClaimOrCheckFamily(_ context.Context, familyKey, claimKey 
 		return true, false, false, nil
 	}
 	if e, ok := s.entries[claimKey]; ok && now.Before(e.expiresAt) {
-		// Collision. If the prior claim is still inside the grace
+		// Collision. A terminal claim (the guarded refresh ended with
+		// an IdP rejection / unusable token) is a definitively spent
+		// token: never classify it as a benign race, however fresh.
+		// Otherwise, if the prior claim is still inside the grace
 		// window the call is treated as a benign concurrent submit
 		// (parallel-tab refresh, double-submit on slow network) — the
 		// family is NOT revoked, the caller surfaces a transient
@@ -167,7 +174,7 @@ func (s *MemoryStore) ClaimOrCheckFamily(_ context.Context, familyKey, claimKey 
 		// (e.g. a Mark that happened to land on this key) has a
 		// zero setAt — `now.Sub(time.Time{})` is huge and exits the
 		// grace branch correctly.
-		if graceWindow > 0 && now.Sub(e.setAt) < graceWindow {
+		if !e.terminal && graceWindow > 0 && now.Sub(e.setAt) < graceWindow {
 			return false, true, false, nil
 		}
 		// Stale reuse past the grace window: revoke the family
@@ -200,6 +207,22 @@ func (s *MemoryStore) Release(_ context.Context, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.entries, key)
+	return nil
+}
+
+// FinalizeClaim implements ClaimTerminalizer: it flips an existing claim
+// slot into the terminal state while preserving (and, if the caller
+// passes the token's remaining life, re-anchoring) its expiry. It is an
+// overwrite of a key the claim path already created, so the size cap is
+// not consulted.
+func (s *MemoryStore) FinalizeClaim(_ context.Context, key string, ttl time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if ttl <= 0 {
+		ttl = time.Second
+	}
+	s.entries[key] = memoryEntry{expiresAt: now.Add(ttl), setAt: now, terminal: true}
 	return nil
 }
 

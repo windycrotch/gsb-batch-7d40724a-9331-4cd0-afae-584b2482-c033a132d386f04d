@@ -893,7 +893,12 @@ func TestDocs_DoNotClaimUnsafeInlineStyles(t *testing.T) {
 		}
 		scanned++
 		if rel, e := filepath.Rel(root, path); e == nil {
-			seen[rel] = true
+			// Normalise to slash form: the must-scan list below is written
+			// with forward slashes (and matches the repo's documented
+			// paths); on Windows filepath.Rel returns backslashes and the
+			// membership check would otherwise report scanned files as
+			// "never scanned".
+			seen[filepath.ToSlash(rel)] = true
 		}
 		body, err := os.ReadFile(path)
 		if err != nil {

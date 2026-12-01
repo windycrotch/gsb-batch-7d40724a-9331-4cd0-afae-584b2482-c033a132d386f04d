@@ -134,12 +134,30 @@ the proxy's own client registration — check `OIDC_CLIENT_SECRET`.
 
 A slow IdP has one more side effect: the IdP call runs while the
 client's single-use claim is held, so a client that resends the same
-authorization code at any point before the first request returns, or
-the same refresh token after `REFRESH_RACE_GRACE_SEC`, is read as a
-replay (`authorization_code_replay`
+authorization code while the first request is still waiting on the
+IdP, or the same refresh token more than `REFRESH_RACE_GRACE_SEC`
+after the first claim, is read as a replay
+(`authorization_code_replay`
 / `refresh_token_reuse_detected`, family revoked, one extra sign-in).
-During an IdP slowdown, treat such alerts as noise unless they persist
-after the IdP recovers.
+A resend *inside* the window is the benign race: 429
+`refresh_concurrent_submit` with `Retry-After` equal to the configured
+window seconds and no family revocation. During an IdP slowdown, treat
+post-window reuse alerts as noise unless they persist after the IdP
+recovers.
+
+The claim lifecycle is settled by the upstream outcome and the cleanup
+is detached from the client connection (a bounded context via
+`context.WithoutCancel`), so a client that disconnects while the IdP is
+failing still releases the claim: the same-token retry after the 503
+succeeds and does not increment `mcp_auth_replay_detected_total`. If
+the IdP instead answers with an explicit refusal (`invalid_grant`,
+`interaction_required`, …) or an unusable token response, the claim is
+finalized terminal: the token stays spent and an immediate retry is
+answered 400 `refresh_reuse_detected` (family revoked) even inside the
+grace window — the client must sign in again, and the second request
+never reaches the IdP. The family-revocation marker lives for
+`max(7d, the revoked token's remaining lifetime)`, so it cannot expire
+before the family's tokens do.
 
 Known limitation: after an ambiguous IdP outcome (the 10 s timeout, or
 the client hanging up once the request left) the proxy releases the

@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -294,9 +295,13 @@ func handleAuthorizationCode(w http.ResponseWriter, r *http.Request, tm *token.M
 	// record expires naturally once replay is no longer possible. TokenID is
 	// guaranteed non-empty by the upfront check above.
 	claimKey := replay.NamespacedKey("authz_code", code.TokenID)
+	// Claim TTL matches the remaining code lifetime so the record
+	// expires naturally once replay is no longer possible. Also handed
+	// to redeemIdPRefresh so a terminal IdP refusal can finalize the
+	// claim without shortening its horizon.
+	codeClaimTTL := max(time.Until(code.ExpiresAt), time.Second)
 	if replayStore != nil {
-		remaining := max(time.Until(code.ExpiresAt), time.Second)
-		if err := replayStore.ClaimOnce(r.Context(), claimKey, remaining); err != nil {
+		if err := replayStore.ClaimOnce(r.Context(), claimKey, codeClaimTTL); err != nil {
 			if errors.Is(err, replay.ErrAlreadyClaimed) {
 				// RFC 6749 §4.1.2: "If an authorization code is used
 				// more than once, the authorization server MUST deny
@@ -339,7 +344,7 @@ func handleAuthorizationCode(w http.ResponseWriter, r *http.Request, tm *token.M
 		}
 	}
 
-	tokens, ok := redeemIdPRefresh(w, r, cfg, logger, replayStore, claimKey, code.IdPRefreshToken, code.Subject, client.ID)
+	tokens, ok := redeemIdPRefresh(w, r, cfg, logger, replayStore, claimKey, codeClaimTTL, code.IdPRefreshToken, code.Subject, client.ID)
 	if !ok {
 		return
 	}
@@ -511,16 +516,32 @@ func handleRefreshToken(w http.ResponseWriter, r *http.Request, tm *token.Manage
 	//      cannot be rotated again. A second claim on the same TokenID is the
 	//      signal that the token was leaked.
 	claimKey := replay.NamespacedKey("refresh", refresh.TokenID)
+	// The claim record lives exactly as long as the presented token
+	// can still be redeemed (floor 1s so Redis PX never gets 0). It is
+	// reused as the TTL for a terminal-claim finalization if the IdP
+	// answers definitively, so the terminal marker never shortens the
+	// claim's protection horizon.
+	claimTTL := max(time.Until(refresh.ExpiresAt), time.Second)
 	if replayStore != nil {
 		familyKey := replay.NamespacedKey("refresh_family_revoked", refresh.FamilyID)
-		claimTTL := max(time.Until(refresh.ExpiresAt), time.Second)
+		// The family-revocation marker MUST outlive every token still
+		// alive in the lineage, or the marker expires first and a
+		// rotated sibling resurrects the family (H3 stale-epoch).
+		// Every rotated refresh is minted with refreshTokenTTL, so the
+		// lineage ceiling is refreshTokenTTL; the presented blob may
+		// carry a longer sealed lifetime (custom/legacy tokens and
+		// tests), so take the max rather than the constant alone. The
+		// same value is passed atomically into the script's on-reuse
+		// SET, so "reuse detected ⇒ marker covers the family" holds
+		// without a second round trip.
+		familyTTL := max(refreshTokenTTL, claimTTL)
 		// ClaimOrCheckFamily runs check + claim + on-reuse-revocation
 		// as a single linearizable operation. When alreadyClaimed is
 		// true the family is ALREADY revoked atomically inside the
 		// store; the handler does not need (and must not attempt) a
 		// separate Mark — doing so would reintroduce the fail-open
 		// path a client cancel could cut short.
-		revoked, racing, alreadyClaimed, err := replayStore.ClaimOrCheckFamily(r.Context(), familyKey, claimKey, claimTTL, refreshTokenTTL, cfg.RefreshRaceGrace)
+		revoked, racing, alreadyClaimed, err := replayStore.ClaimOrCheckFamily(r.Context(), familyKey, claimKey, claimTTL, familyTTL, cfg.RefreshRaceGrace)
 		if err != nil {
 			logger.Error("replay_store_error", zap.String("op", "claim_refresh_family"), zap.Error(err))
 			metrics.AccessDenied.WithLabelValues("replay_store_unavailable").Inc()
@@ -552,19 +573,17 @@ func handleRefreshToken(w http.ResponseWriter, r *http.Request, tm *token.Manage
 				zap.String("subject", refresh.Subject),
 				zap.String("client_id", client.ID),
 			)
-			// Retry-After matches the default grace window so a
-			// well-behaved client retries roughly when the legit
-			// peer's new refresh has had time to land in shared
-			// storage. The exact value is conservative; clients
-			// MAY retry sooner if they observe the new refresh.
-			//
-			// Fixed, unlike the jittered replay-store and IdP-exchange
-			// helpers: this rejection is scoped to one token family's
-			// two racing peers, not to a population every replica is
-			// rejecting at once, so there is no herd to desynchronise —
-			// and spreading it past the grace window would only delay
-			// the retry that is meant to land just after it.
-			w.Header().Set("Retry-After", "2")
+			// Retry-After is derived from the SAME window the atomic
+			// script classified against: the header and the store's
+			// grace arithmetic must share one time bound. A hardcoded
+			// "2" while REFRESH_RACE_GRACE_SEC is set wider would pace
+			// a well-behaved retry across the boundary, where the same
+			// duplicate is then read as stale reuse and revokes the
+			// family — the exact benign-race/replay pollution this
+			// window exists to prevent. ceil keeps whole-second HTTP
+			// header semantics and a floor of 1; with the default 2s
+			// configuration the wire value is still "2".
+			w.Header().Set("Retry-After", raceRetryAfterSeconds(cfg.RefreshRaceGrace))
 			writeOAuthError(w, r, http.StatusTooManyRequests, "invalid_grant", "refresh token concurrent submit; the legitimate peer is rotating, retry after the new refresh lands", codeRefreshConcurrent)
 			return
 		}
@@ -585,7 +604,7 @@ func handleRefreshToken(w http.ResponseWriter, r *http.Request, tm *token.Manage
 	// after the cutoff, family and reuse checks above, so a revoked or
 	// replayed refresh token never reaches the IdP.
 	email, groups := refresh.Email, refresh.Groups
-	tokens, ok := redeemIdPRefresh(w, r, cfg, logger, replayStore, claimKey, refresh.IdPRefreshToken, refresh.Subject, client.ID)
+	tokens, ok := redeemIdPRefresh(w, r, cfg, logger, replayStore, claimKey, claimTTL, refresh.IdPRefreshToken, refresh.Subject, client.ID)
 	if !ok {
 		return
 	}
@@ -789,14 +808,35 @@ func expiresIn(claims *token.Claims, forward bool) int {
 // idpRetryAfterMax caps a Retry-After taken from the IdP.
 const idpRetryAfterMax = 120 * time.Second
 
+// raceRetryAfterSeconds converts the configured competition (grace)
+// window into the Retry-After value the racing 429 carries. The header
+// and the store's grace classification must use the same bound: the
+// atomic script classifies a collision by claim age against grace, so
+// advertising a fixed 2s while the operator configured a wider (or
+// narrower) window lets a client-paced retry cross the classify
+// boundary and turn a benign duplicate into a family-revoking replay.
+// Whole seconds are required by the HTTP Retry-After delta-seconds
+// form; ceil never under-promises the window and the floor of 1 keeps
+// the header meaningful for sub-second test windows. With the default
+// 2s configuration the value is the historical "2".
+func raceRetryAfterSeconds(grace time.Duration) string {
+	secs := int(math.Ceil(grace.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return strconv.Itoa(secs)
+}
+
 // redeemIdPRefresh redeems an IdP refresh token and, on failure, writes
 // the response itself. With forwarding off it does nothing: (nil, true). It must run AFTER the single-use claim named by
 // claimKey, so a replayed token never reaches the IdP or its bucket.
 //
 // Throttled and unavailable release the claim (503 + Retry-After, the
 // client retries the same token; 400 if the release fails). Rejected and
-// failed keep it spent (400 invalid_grant).
-func redeemIdPRefresh(w http.ResponseWriter, r *http.Request, cfg TokenConfig, logger *zap.Logger, store replay.Store, claimKey, idpRefreshToken, subject, clientID string) (*idpTokens, bool) {
+// failed finalize the claim as terminal (400 invalid_grant): the token
+// stays spent and an immediate retry is classified as reuse rather
+// than as another benign race.
+func redeemIdPRefresh(w http.ResponseWriter, r *http.Request, cfg TokenConfig, logger *zap.Logger, store replay.Store, claimKey string, claimTTL time.Duration, idpRefreshToken, subject, clientID string) (*idpTokens, bool) {
 	if !cfg.ForwardIdPToken {
 		return nil, true
 	}
@@ -828,9 +868,18 @@ func redeemIdPRefresh(w http.ResponseWriter, r *http.Request, cfg TokenConfig, l
 	switch re.Kind {
 	case idpRefreshRejected:
 		logger.Warn("idp_refresh_rejected", fields...)
+		// The IdP definitively refused this refresh lineage: the
+		// client's proxy token is dead. Mark the claim terminal so a
+		// same-token retry is a strict reuse (400 + family revoke)
+		// even inside the race window, instead of a retryable 429.
+		finalizeClaimTerminal(r, store, claimKey, claimTTL, logger, "idp_refresh_rejected")
 		writeOAuthError(w, r, http.StatusBadRequest, "invalid_grant", "identity provider rejected the refresh token", codeIdPRefreshRejected)
 	case idpRefreshFailed:
 		logger.Error("idp_refresh_failed", fields...)
+		// A malformed/unusable success or a non-retryable error means
+		// the IdP processed the grant and likely rotated its token:
+		// same terminal treatment as an explicit rejection.
+		finalizeClaimTerminal(r, store, claimKey, claimTTL, logger, "idp_refresh_failed")
 		writeOAuthError(w, r, http.StatusBadRequest, "invalid_grant", "identity provider returned an unusable token response", codeIdPRefreshFailed)
 	default:
 		logger.Error("idp_refresh_unavailable", fields...)
@@ -848,6 +897,16 @@ func redeemIdPRefresh(w http.ResponseWriter, r *http.Request, cfg TokenConfig, l
 	return nil, false
 }
 
+// detachedStoreContext returns a bounded context independent of the
+// inbound request's cancellation. Store cleanup after a terminal or
+// transient upstream outcome must complete even if the client hung up
+// mid-request: net/http cancels r.Context() on connection close, and
+// tying the Redis/Memory write to it would skip the release/finalize
+// the next retry depends on.
+func detachedStoreContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), idpClaimReleaseTimeout)
+}
+
 // releaseForRetry gives the single-use claim back after a transient
 // failure, before anything was issued, and reports whether the client
 // may retry with the same token. Detached from the request context: a
@@ -856,13 +915,34 @@ func releaseForRetry(r *http.Request, store replay.Store, claimKey string, logge
 	if store == nil {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), idpClaimReleaseTimeout)
+	ctx, cancel := detachedStoreContext(r)
 	defer cancel()
 	if err := store.Release(ctx, claimKey); err != nil {
 		logger.Error("replay_claim_release_failed", zap.String("op", op), zap.Error(err))
 		return false
 	}
 	return true
+}
+
+// finalizeClaimTerminal marks a claim as definitively spent after a
+// terminal IdP outcome. Stores without the optional ClaimTerminalizer
+// capability (e.g. test doubles implementing only replay.Store) keep
+// the time-based grace behavior; the built-in Redis and Memory stores
+// implement it. A finalize failure is logged but does not change the
+// terminal 400 the caller already owes the client.
+func finalizeClaimTerminal(r *http.Request, store replay.Store, claimKey string, ttl time.Duration, logger *zap.Logger, op string) {
+	if store == nil || ttl <= 0 {
+		return
+	}
+	terminal, ok := store.(replay.ClaimTerminalizer)
+	if !ok {
+		return
+	}
+	ctx, cancel := detachedStoreContext(r)
+	defer cancel()
+	if err := terminal.FinalizeClaim(ctx, claimKey, ttl); err != nil {
+		logger.Error("replay_claim_finalize_failed", zap.String("op", op), zap.Error(err))
+	}
 }
 
 // refreshIdentity re-applies the sign-in policy to the id_token the IdP
