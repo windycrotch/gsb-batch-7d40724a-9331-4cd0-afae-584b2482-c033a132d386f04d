@@ -3,6 +3,7 @@ package multiplexer
 import (
 	"context"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -75,8 +76,12 @@ type dialogue struct {
 	// ctx/cancel controls dialogue lifetime; replaces dialogueOK bool.
 	// All senders select on ctx.Done() before writing to writeInCh.
 	aborted uint32
-	ctx     context.Context
-	cancel  context.CancelFunc
+	// rejectCause records why an inbound control packet terminated this
+	// dialogue; nil unless a reset or window update was refused.
+	rejectMu    sync.Mutex
+	rejectCause error
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	// io
 	readInCh, writeOutCh     chan packet.Packet
@@ -858,9 +863,39 @@ func (dg *dialogue) Abort() error {
 	dg.closeIO()
 	return err
 }
+
+// receiveReset terminates the dialogue and reclaims its pending negotiation
+// entry under the manager lock. The negotiating map is keyed by the local
+// NegotiateID, so pass the peer's quoted ID when the stream is still opening.
 func (dg *dialogue) receiveReset() {
 	atomic.StoreUint32(&dg.aborted, 1)
 	dg.closeIO()
+}
+
+// receiveReject terminates a dialogue whose inbound control packet failed
+// validation, and records the cause. It never touches other dialogues or the
+// connection: only this stream becomes terminal, and its pending I/O unblocks
+// with ErrStreamAborted on the next call.
+func (dg *dialogue) receiveReject(p *packet.RejectedStreamPacket) {
+	atomic.StoreUint32(&dg.aborted, 1)
+	dg.rejectMu.Lock()
+	if dg.rejectCause == nil {
+		if p != nil {
+			dg.rejectCause = p.Cause
+		} else {
+			dg.rejectCause = packet.ErrIllegalPacket
+		}
+	}
+	dg.rejectMu.Unlock()
+	dg.closeIO()
+}
+
+// Rejected reports the terminal cause when this dialogue was terminated by an
+// inbound control rejection, or nil otherwise.
+func (dg *dialogue) Rejected() error {
+	dg.rejectMu.Lock()
+	defer dg.rejectMu.Unlock()
+	return dg.rejectCause
 }
 
 func (dg *dialogue) ForceClose() { dg.closeIO() }

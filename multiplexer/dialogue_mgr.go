@@ -49,10 +49,14 @@ type dialogueMgr struct {
 	resets        map[uint64]*packet.StreamResetPacket
 	resetPending  int           // queued plus currently being written; protected by creditMu
 	resetPressure chan struct{} // non-nil while admission is paused
-	creditMu      sync.Mutex
-	credits       map[*dialogue]*packet.WindowUpdatePacket
-	creditWake    chan struct{}
-	creditDone    chan struct{}
+	// rejectedControls counts inbound control packets (reset or window
+	// update) that were refused. Deployments can observe malicious or
+	// misbehaving peers through this counter instead of silent drops.
+	rejectedControls uint64
+	creditMu         sync.Mutex
+	credits          map[*dialogue]*packet.WindowUpdatePacket
+	creditWake       chan struct{}
+	creditDone       chan struct{}
 	// options
 	*multiplexerOpts
 	// under layer
@@ -69,6 +73,10 @@ type dialogueMgr struct {
 	mgrOK                bool
 	dialogues            map[uint64]*dialogue // key: dialogueID, value: dialogue
 	negotiatingDialogues map[uint64]*dialogue
+	// pendingByPeerNegotiate indexes in-flight openings by the ID the peer
+	// quoted (its own local opening ID). A reset names that ID, which is not
+	// necessarily our local map key, so this lookup must exist independently.
+	pendingByPeerNegotiate map[uint64]*dialogue
 }
 
 type MultiplexerOption func(*multiplexerOpts)
@@ -145,11 +153,12 @@ func NewDialogueMgr(cn conn.Conn, mpopts ...MultiplexerOption) (Multiplexer, err
 			readBufferSize:  -1,
 			writeBufferSize: -1,
 		},
-		cn:                   cn,
-		mgrOK:                true,
-		dialogues:            make(map[uint64]*dialogue),
-		negotiatingDialogues: make(map[uint64]*dialogue),
-		closeCh:              make(chan struct{}),
+		cn:                     cn,
+		mgrOK:                  true,
+		dialogues:              make(map[uint64]*dialogue),
+		negotiatingDialogues:   make(map[uint64]*dialogue),
+		pendingByPeerNegotiate: make(map[uint64]*dialogue),
+		closeCh:                make(chan struct{}),
 	}
 	dm.resets = make(map[uint64]*packet.StreamResetPacket)
 	dm.flowCtx, dm.flowCancel = context.WithCancel(context.Background())
@@ -218,6 +227,9 @@ func (dm *dialogueMgr) DialogueOnline(dg delegate.DialogueDescriber) error {
 	if ok {
 		delete(dm.negotiatingDialogues, dg.NegotiatingID())
 	}
+	if peer := dg.(*dialogue).peerNegotiatingID; peer != 0 && dm.pendingByPeerNegotiate[peer] == dg.(*dialogue) {
+		delete(dm.pendingByPeerNegotiate, peer)
+	}
 	dm.dialogues[dg.DialogueID()] = dg.(*dialogue)
 	acceptFn := dm.dialogueAcceptFn
 	acceptCh := dm.dialogueAcceptCh
@@ -245,6 +257,9 @@ func (dm *dialogueMgr) DialogueOffline(dg delegate.DialogueDescriber) error {
 
 	if dm.negotiatingDialogues[dg.NegotiatingID()] == dg {
 		delete(dm.negotiatingDialogues, dg.NegotiatingID())
+	}
+	if peer := dg.(*dialogue).peerNegotiatingID; peer != 0 && dm.pendingByPeerNegotiate[peer] == dg.(*dialogue) {
+		delete(dm.pendingByPeerNegotiate, peer)
 	}
 	_, ok := dm.dialogues[dialogueID]
 	if ok {
@@ -305,6 +320,7 @@ func (dm *dialogueMgr) OpenDialogueContext(ctx context.Context, meta []byte, pee
 		return nil, err
 	}
 	dm.negotiatingDialogues[negotiatingID] = dg
+	dm.pendingByPeerNegotiate[negotiatingID] = dg
 	dm.mtx.Unlock()
 	// Open take times, shouldn't be locked
 	err = dg.open(ctx)
@@ -313,11 +329,17 @@ func (dm *dialogueMgr) OpenDialogueContext(ctx context.Context, meta []byte, pee
 		dm.log.Debugf("dialogue open err: %s, clientID: %d, negotiatingID: %d", err, dm.cn.ClientID(), dg.negotiatingID)
 		dm.mtx.Lock()
 		delete(dm.negotiatingDialogues, negotiatingID)
+		if dm.pendingByPeerNegotiate[negotiatingID] == dg {
+			delete(dm.pendingByPeerNegotiate, negotiatingID)
+		}
 		dm.mtx.Unlock()
 		return nil, err
 	}
 	dm.mtx.Lock()
 	delete(dm.negotiatingDialogues, negotiatingID)
+	if dm.pendingByPeerNegotiate[negotiatingID] == dg {
+		delete(dm.pendingByPeerNegotiate, negotiatingID)
+	}
 	if err := ctx.Err(); err != nil {
 		dm.mtx.Unlock()
 		dg.ForceClose()
@@ -404,6 +426,9 @@ FINI:
 
 func (dm *dialogueMgr) handlePkt(pkt packet.Packet) {
 	switch realPkt := pkt.(type) {
+	case *packet.RejectedStreamPacket:
+		dm.applyReject(realPkt)
+		return
 	case *packet.StreamResetPacket:
 		dm.applyReset(realPkt)
 		return
@@ -427,6 +452,12 @@ func (dm *dialogueMgr) handlePkt(pkt packet.Packet) {
 		}
 		dm.mtx.Lock()
 		dm.negotiatingDialogues[negotiatingID] = dg
+		// The peer keys this pending entry by the NegotiateID it sent, but we
+		// store it under a locally generated ID. Index the peer-visible ID so
+		// a reset quoting it resolves while the handshake is still in flight.
+		if peerID := realPkt.NegotiateID(); peerID != 0 {
+			dm.pendingByPeerNegotiate[peerID] = dg
+		}
 		readInCh := dg.readInCh
 		dm.mtx.Unlock()
 		dm.deliver(dg, readInCh, pkt)

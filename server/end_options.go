@@ -23,6 +23,10 @@ type EndOptions struct {
 	AcceptStreamFunc                func(geminio.Stream)
 	ClosedStreamFunc                func(geminio.Stream)
 	ReadBufferSize, WriteBufferSize int
+	// StreamReset controls whether this end offers the stream_reset
+	// capability. The default (nil) offers it; an explicit false models a peer
+	// that cannot negotiate stream termination.
+	StreamReset *bool
 }
 
 func (eo *EndOptions) SetTimer(timer timer.Timer) {
@@ -69,6 +73,11 @@ func (eo *EndOptions) SetClosedStreamFunc(fn func(geminio.Stream)) {
 func (eo *EndOptions) SetBufferSize(read, write int) {
 	eo.ReadBufferSize = read
 	eo.WriteBufferSize = write
+}
+
+// SetStreamReset enables or disables this end's stream_reset offer.
+func (eo *EndOptions) SetStreamReset(enabled bool) {
+	eo.StreamReset = &enabled
 }
 
 func NewEndOptions() *EndOptions {
@@ -121,6 +130,9 @@ func MergeEndOptions(opts ...*EndOptions) *EndOptions {
 		}
 		if opt.WriteBufferSize > 0 {
 			eo.WriteBufferSize = opt.WriteBufferSize
+		}
+		if opt.StreamReset != nil {
+			eo.StreamReset = opt.StreamReset
 		}
 	}
 	return eo

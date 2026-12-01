@@ -75,6 +75,19 @@ func OptionServerConnBufferSize(read, write int) ServerConnOption {
 	}
 }
 
+// OptionServerConnStreamReset controls whether this server advertises the
+// stream_reset capability in its ConnAck. Both sides must independently offer
+// it for resets to become legal; disabling it models a non-negotiating peer.
+func OptionServerConnStreamReset(enabled bool) ServerConnOption {
+	return func(sc *ServerConn) {
+		if enabled {
+			atomic.StoreUint32(&sc.resetEnabled, 1)
+		} else {
+			atomic.StoreUint32(&sc.resetEnabled, 0)
+		}
+	}
+}
+
 func OptionServerConnClientID(clientID uint64) ServerConnOption {
 	return func(sc *ServerConn) {
 		sc.clientID = clientID
@@ -92,6 +105,7 @@ func NewServerConn(netconn net.Conn, opts ...ServerConnOption) (*ServerConn, err
 			netconn:      netconn,
 			side:         geminio.RecipientSide,
 			connOK:       true,
+			resetEnabled: 1,
 			monitorStop:  make(chan struct{}),
 			readInSize:   256,
 			writeOutSize: 256,
@@ -423,7 +437,8 @@ func (sc *ServerConn) handleInConnPacket(pkt *packet.ConnPacket) iodefine.IORet 
 		atomic.StoreUint64(&sc.clientID, pkt.ClientID)
 	}
 
-	if pkt.ConnData.StreamReset == packet.StreamResetV1 && pkt.ConnData.FlowControl == packet.FlowControlV1 {
+	if pkt.ConnData.StreamReset == packet.StreamResetV1 && pkt.ConnData.FlowControl == packet.FlowControlV1 &&
+		atomic.LoadUint32(&sc.resetEnabled) != 0 {
 		atomic.StoreUint32(&sc.streamReset, packet.StreamResetV1)
 	}
 	if pkt.ConnData.FlowControl == packet.FlowControlV1 {

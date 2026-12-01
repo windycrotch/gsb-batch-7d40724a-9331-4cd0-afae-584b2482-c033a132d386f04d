@@ -2,6 +2,7 @@ package conn
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -55,8 +56,9 @@ type connOpts struct {
 }
 
 type baseConn struct {
-	streamReset uint32
-	flowControl uint32 // immutable after the connection handshake
+	streamReset  uint32 // negotiated: 1 only when both peers advertised it
+	resetEnabled uint32 // local offer; 1 unless the application disables it
+	flowControl  uint32 // immutable after the connection handshake
 	// pendingUp/pendingDown are owned only by handlePkt.
 	pendingUp   packet.Packet
 	pendingDown packet.Packet
@@ -247,6 +249,23 @@ func (bc *baseConn) readPkt() {
 	for {
 		pkt, err := packet.DecodeFromReader(bc.netconn)
 		if err != nil {
+			// A control packet whose fixed-size body was consumed in full but
+			// whose payload failed validation must terminate only the named
+			// stream. The decoder keeps the dialogue ID so routing can remain
+			// in-sync; failing the whole transport here would punish unrelated
+			// streams for one bad peer update.
+			var control *packet.StreamControlError
+			if errors.As(err, &control) {
+				bc.log.Warnf("control packet rejected, dialogueID: %d, type: %s, err: %s, clientID: %d",
+					control.DialogueID, control.Typ.String(), control.Err, bc.ClientID())
+				rejected := packet.NewRejectedStreamPacket(control.Typ, control.DialogueID, control.Err)
+				select {
+				case bc.readInCh <- rejected:
+				case <-bc.ctx.Done():
+					goto FINI
+				}
+				continue
+			}
 			if iodefine.ErrUseOfClosedNetwork(err) {
 				bc.log.Debugf("conn read down closed, clientID: %d", bc.ClientID())
 			} else {

@@ -577,13 +577,17 @@ Geminio 的多路复用机制通过以下方式实现：
 
 ### 异常流终止与排空总时限
 
-双方在 Conn/ConnAck 的 `stream_reset: 1` 字段协商流终止能力，且必须同时启用 `flow_control: 1`。未协商时不发送新包。
+双方在 Conn/ConnAck 的 `stream_reset: 1` 字段协商流终止能力，且必须同时启用 `flow_control: 1`。未协商时不发送新包。任一端都可通过 `SetStreamReset(false)` / `Option*ConnStreamReset(false)` 关闭本端 offer；双方各自独立协商，任一端不提供即视为“未协商”。
 
 `geminio.AbortStream(stream)` 立即取消本地 IO，并异步通知对端；它与保持原语义的本地 `ForceClose()` 分开。对不支持能力的端仍清理本地，但返回 `ErrStreamAbortUnsupported`，不保证远端资源释放。收到终止后的原始流 Read/Write 返回 `ErrStreamAborted`，而不是正常 EOF。
 
-终止包为 `0x44`，body 长度固定 16 字节：dialogue ID（uint64）和接收端的 negotiating ID（uint64，未知时为零），均采用网络字节序。第二个 ID 用于接收方刚 Accept 就取消、RESET 先于 SessionAck 到达的情况。已建立流优先按 dialogue ID 查找，否则按 negotiating ID 找到正在建立的流。重复、迟到和未知 ID 的终止忽略，接收终止不会回复另一个终止。
+终止包为 `0x44`，body 长度固定 16 字节：dialogue ID（uint64）和接收端的 negotiating ID（uint64，未知时为零），均采用网络字节序。第二个 ID 用于接收方刚 Accept 就取消、RESET 先于 SessionAck 到达的情况。manager 在同一临界区内依次查找已建立流与待确认开启索引，避免正在发布自身的开启请求在两次查找之间穿越而漏掉终止。待确认索引记录对端可能引用的全部 ID（本地键、本地 negotiating ID、对端 negotiating ID），因此任一端发起都能定位。终止引用的待确认开启条目会被立即回收；若带非零 `NegotiateID` 仍无法定位，会计数并记录告警，而不是静默丢弃。收到终止不会回复另一个终止。
+
+**未协商的终止只拒绝该流，不断连接。** 若两端都未协商 `stream_reset` 却仍收到终止，只终止该命名流，其后续 I/O 返回 `ErrStreamAbortUnsupported`；连接与其它流继续可用。这也覆盖谎报能力的对端。
 
 终止不经过 dialogue 的数据队列或窗口，接收端由 manager 直接取消。发送使用连接现有的有界紧急队列，由原 socket writer 串行写入；不增加每流常驻 goroutine。manager 待发送终止表最多 256 项，另有最多一批 256 项正在写出；溢出关闭连接。发送等待实际 socket write 完成，持续 30 秒无法写出则关闭连接。本地回收不等待这些步骤。终止可以越过尚未写出的数据，只有异常场景使用。
+
+窗口更新携带的字节与包数信用都是增量，且必须为正。解码阶段在接收载荷前即拒绝零信用和超过一整个窗口的声明，返回保留 dialogue ID 的 `*packet.StreamControlError`；连接读取层据此只把拒绝路由到该命名流，帧流不失步，写端以 `ErrIllegalPacket` 解除阻塞而非永久等待，连接仍可用。命名已终止流的窗口更新被忽略：不会复活该流，也不会把信用记到已关闭流上。manager 的 `RejectedControls()` 给出拒绝计数以便观测。正常路径下，未终止的流在信用归还后继续收发推进。
 
 `stream.Close()` 仍尝试排空和握手，但从调用起有 30 秒总时限；具体 stream 实现还提供可选的 `CloseWithTimeout(time.Duration) error` 方法（首次关闭决定时限），到期升级为 Abort。这覆盖尚未进入 dialogue.Close 的阻塞排空阶段。正常结束保留缓冲直到 Read 消费；异常结束清理缓冲并取消未完成 RPC handler。
 

@@ -649,7 +649,22 @@ func (sm *stream) aborted() bool {
 	a, ok := sm.dg.(interface{ Aborted() bool })
 	return ok && a.Aborted()
 }
+
+// rejectedErr returns the cause recorded when an inbound control packet for
+// this stream was refused, or nil. It is separate from a peer-initiated reset
+// so callers can distinguish "your reset was not negotiated" (and therefore
+// rejected) from an ordinary aborted stream.
+func (sm *stream) rejectedErr() error {
+	if r, ok := sm.dg.(interface{ Rejected() error }); ok {
+		return r.Rejected()
+	}
+	return nil
+}
+
 func (sm *stream) terminalError() error {
+	if err := sm.rejectedErr(); err != nil {
+		return err
+	}
 	if sm.aborted() {
 		return geminio.ErrStreamAborted
 	}

@@ -2,10 +2,11 @@ package multiplexer
 
 import (
 	"context"
-	"github.com/singchia/geminio"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/singchia/geminio"
 	"github.com/singchia/geminio/packet"
 )
 
@@ -142,25 +143,115 @@ func (dm *dialogueMgr) deliver(dg *dialogue, ch chan packet.Packet, p packet.Pac
 		dm.cn.ForceClose()
 	}
 }
+
+// lookupDialogue resolves a control packet's dialogue ID to its target under a
+// single lock acquisition. A dialogue moves from the pending maps to the
+// established map during open; looking them up separately lets that transition
+// slip between checks, silently dropping the control packet. Pending entries
+// are consulted by local key and by the ID the peer quoted, so the lookup
+// works from either role before publication completes.
+func (dm *dialogueMgr) lookupDialogue(dialogueID, negotiateID uint64) *dialogue {
+	dm.mtx.RLock()
+	defer dm.mtx.RUnlock()
+	if dg := dm.dialogues[dialogueID]; dg != nil {
+		return dg
+	}
+	if dg := dm.negotiatingDialogues[dialogueID]; dg != nil {
+		return dg
+	}
+	if dg := dm.pendingByPeerNegotiate[dialogueID]; dg != nil {
+		return dg
+	}
+	if negotiateID != 0 && negotiateID != dialogueID {
+		if dg := dm.negotiatingDialogues[negotiateID]; dg != nil {
+			return dg
+		}
+		if dg := dm.pendingByPeerNegotiate[negotiateID]; dg != nil {
+			return dg
+		}
+	}
+	return nil
+}
+
+// registerPending indexes an in-flight opening under every ID the peer might
+// quote in a reset: our local key, the local NegotiatingID, and the peer's
+// NegotiateID once it is known.
+func (dm *dialogueMgr) registerPending(dg *dialogue, peerNegotiateID uint64) {
+	dm.mtx.Lock()
+	defer dm.mtx.Unlock()
+	dm.negotiatingDialogues[dg.negotiatingID] = dg
+	if dg.negotiatingID != 0 {
+		dm.pendingByPeerNegotiate[dg.negotiatingID] = dg
+	}
+	if peerNegotiateID != 0 {
+		dg.peerNegotiatingID = peerNegotiateID
+		dm.pendingByPeerNegotiate[peerNegotiateID] = dg
+	}
+}
+
 func (dm *dialogueMgr) applyCredit(p *packet.WindowUpdatePacket) {
-	capable, ok := dm.cn.(interface{ FlowControl() uint32 })
-	if !ok || capable.FlowControl() != packet.FlowControlV1 {
+	if !dm.flowCapable() {
+		// A window update on a connection that never negotiated flow control
+		// is a protocol violation by an unsupported peer. The decoder already
+		// validated the payload, so this is not a per-stream fault.
 		dm.cn.ForceClose()
 		return
 	}
-	dm.mtx.RLock()
-	dg := dm.dialogues[p.DialogueID]
-	if dg == nil {
-		dg = dm.negotiatingDialogues[p.DialogueID]
-	}
-	dm.mtx.RUnlock()
-	// Late updates for closed dialogues are harmless; IDs are not reused.
+	dg := dm.lookupDialogue(p.DialogueID, 0)
+	// Late updates for a dialogue that has already terminated are harmless;
+	// IDs are never reused, so the credit must not revive or accrue anywhere.
 	if dg == nil || dg.ctx.Err() != nil {
 		return
 	}
 	if dg.flow == nil || !dg.flow.update(p.Credit, p.Packets) {
-		dm.cn.ForceClose()
+		// An update that cannot fit the remaining window would have been
+		// caught here; decode already rejected non-positive and oversized
+		// declarations, so this only fires on internal desynchronisation.
+		// Terminate the owning stream, not the shared transport.
+		dg.receiveReject(packet.NewRejectedStreamPacket(packet.TypeWindowUpdatePacket, p.DialogueID, packet.ErrIllegalPacket))
 	}
+}
+
+// applyReject handles a locally synthesized rejection for a control packet
+// whose payload failed validation. Only the named stream is terminated: decoding
+// consumed the full fixed-size body, so the transport stays in sync and other
+// streams remain usable. The rejection is observable through the closed
+// stream's subsequent I/O returning ErrStreamAborted instead of hanging.
+func (dm *dialogueMgr) applyReject(p *packet.RejectedStreamPacket) {
+	dm.rejectedControlsAdd()
+	if p.DialogueID == 0 {
+		return
+	}
+	dm.log.Warnf("rejected %s for dialogue %d: %v",
+		p.Type().String(), p.DialogueID, p.Cause)
+	dg := dm.lookupDialogue(p.DialogueID, p.DialogueID)
+	if dg == nil {
+		return
+	}
+	dm.receiveReject(dg, p)
+}
+
+// RejectedControls reports how many inbound control packets were refused.
+// It is safe to call concurrently with packet dispatch.
+func (dm *dialogueMgr) RejectedControls() uint64 {
+	return atomic.LoadUint64(&dm.rejectedControls)
+}
+
+func (dm *dialogueMgr) rejectedControlsAdd() {
+	atomic.AddUint64(&dm.rejectedControls, 1)
+}
+
+func (dm *dialogueMgr) flowCapable() bool {
+	c, ok := dm.cn.(interface{ FlowControl() uint32 })
+	return ok && c.FlowControl() == packet.FlowControlV1
+}
+
+// receiveReject terminates the dialogue and reclaims its pending negotiation
+// entry, mirroring receiveReset. A malformed update for a stream that is still
+// negotiating must not leave that opening alive.
+func (dm *dialogueMgr) receiveReject(dg *dialogue, p *packet.RejectedStreamPacket) {
+	dm.reclaimPending(dg)
+	dg.receiveReject(p)
 }
 func (dm *dialogueMgr) returnCredit(dg *dialogue, id uint64, n, count uint32) {
 	dm.creditMu.Lock()
@@ -249,18 +340,25 @@ func (dm *dialogueMgr) resetCapable() bool {
 	c, ok := dm.cn.(interface{ StreamReset() uint32 })
 	return ok && c.StreamReset() == packet.StreamResetV1
 }
+
 func (dm *dialogueMgr) queueReset(dg *dialogue) error {
 	if !dm.resetCapable() {
 		return geminio.ErrStreamAbortUnsupported
 	}
-	// Only established IDs can be sent. OpenStreamContext owns negotiation cancellation.
+	// Established ID when we have one; otherwise quote the peer's NegotiateID
+	// so a reset racing an in-flight open can still reclaim the peer's pending
+	// entry. OpenStreamContext owns negotiation cancellation for our own open.
 	dm.mtx.RLock()
 	var id uint64
+	negotiateID := dg.peerNegotiatingID
 	for key, current := range dm.dialogues {
 		if current == dg {
 			id = key
 			break
 		}
+	}
+	if id == 0 {
+		id = dg.negotiatingID
 	}
 	dm.mtx.RUnlock()
 	if id == 0 {
@@ -281,7 +379,7 @@ func (dm *dialogueMgr) queueReset(dg *dialogue) error {
 		dm.resetPressure = make(chan struct{})
 	}
 	dm.resets[id] = packet.NewStreamResetPacket(id)
-	dm.resets[id].NegotiateID = dg.peerNegotiatingID
+	dm.resets[id].NegotiateID = negotiateID
 	delete(dm.credits, dg)
 	dm.creditMu.Unlock()
 	select {
@@ -290,20 +388,70 @@ func (dm *dialogueMgr) queueReset(dg *dialogue) error {
 	}
 	return nil
 }
+
+// applyReset handles a peer's stream reset. A reset is legal only when both
+// sides independently negotiated stream_reset. An unsupported peer's reset is
+// rejected for the named stream, never by tearing down the whole connection:
+// the connection and unrelated dialogues keep working.
 func (dm *dialogueMgr) applyReset(p *packet.StreamResetPacket) {
 	if !dm.resetCapable() {
-		dm.cn.ForceClose()
+		dm.log.Errorf("reset rejected, stream_reset not negotiated, dialogueID: %d, negotiateID: %d, clientID: %d",
+			p.DialogueID, p.NegotiateID, dm.cn.ClientID())
+		dm.rejectReset(p)
 		return
 	}
-	dm.mtx.RLock()
-	dg := dm.dialogues[p.DialogueID]
-	if dg == nil && p.NegotiateID != 0 {
-		dg = dm.negotiatingDialogues[p.NegotiateID]
+	dg := dm.lookupDialogue(p.DialogueID, p.NegotiateID)
+	if dg == nil {
+		// A reset naming a pending opening we cannot find is still observable,
+		// not silently dropped. When a NegotiateID is present it should always
+		// resolve; report it and count it, then give up on that stream only.
+		dm.rejectedControlsAdd()
+		if p.NegotiateID != 0 {
+			dm.log.Errorf("reset for unknown negotiateID: %d, dialogueID: %d, clientID: %d",
+				p.NegotiateID, p.DialogueID, dm.cn.ClientID())
+		}
+		return
 	}
-	dm.mtx.RUnlock()
-	// Unknown and late resets are harmless. Never echo a received reset.
-	if dg != nil {
-		dg.receiveReset()
+	// The receiver must reclaim the pending opening entry now; otherwise an
+	// entry would linger after the opener abandoned the handshake.
+	dm.receiveReset(dg)
+}
+
+// rejectReset is the observable rejection path for an unnegotiated reset. It
+// terminates the named stream, if any, and never affects the connection.
+func (dm *dialogueMgr) rejectReset(p *packet.StreamResetPacket) {
+	dg := dm.lookupDialogue(p.DialogueID, p.NegotiateID)
+	if dg == nil {
+		dm.rejectedControlsAdd()
+		return
+	}
+	target := p.DialogueID
+	if target == 0 {
+		target = dg.negotiatingID
+	}
+	dm.receiveReject(dg, packet.NewRejectedStreamPacket(packet.TypeStreamResetPacket, target, geminio.ErrStreamAbortUnsupported))
+}
+
+// receiveReset terminates the dialogue and reclaims every pending-negotiation
+// index entry under the manager lock, so a later SessionAck cannot resurrect
+// an abandoned opening.
+func (dm *dialogueMgr) receiveReset(dg *dialogue) {
+	dm.reclaimPending(dg)
+	dg.receiveReset()
+}
+
+// reclaimPending forgets an in-flight dialogue from all pending indexes.
+func (dm *dialogueMgr) reclaimPending(dg *dialogue) {
+	dm.mtx.Lock()
+	defer dm.mtx.Unlock()
+	if dg.negotiatingID != 0 && dm.negotiatingDialogues[dg.negotiatingID] == dg {
+		delete(dm.negotiatingDialogues, dg.negotiatingID)
+	}
+	if dg.negotiatingID != 0 && dm.pendingByPeerNegotiate[dg.negotiatingID] == dg {
+		delete(dm.pendingByPeerNegotiate, dg.negotiatingID)
+	}
+	if peer := dg.peerNegotiatingID; peer != 0 && dm.pendingByPeerNegotiate[peer] == dg {
+		delete(dm.pendingByPeerNegotiate, peer)
 	}
 }
 

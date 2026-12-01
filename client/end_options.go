@@ -23,6 +23,11 @@ type EndOptions struct {
 	RemoteMethodCheck               bool
 	LocalMethods                    []*geminio.MethodRPC
 	ReadBufferSize, WriteBufferSize int
+	// StreamReset controls whether this end offers the stream_reset
+	// capability. The default (nil) offers it; an explicit false models a peer
+	// that cannot negotiate stream termination, so the two ends independently
+	// settle on "not negotiated" and resets are rejected.
+	StreamReset *bool
 }
 
 func (eo *EndOptions) SetTimer(timer timer.Timer) {
@@ -57,6 +62,12 @@ func (eo *EndOptions) SetWaitRemoteRPCs(methods ...string) {
 func (eo *EndOptions) SetBufferSize(read, write int) {
 	eo.ReadBufferSize = read
 	eo.WriteBufferSize = write
+}
+
+// SetStreamReset enables or disables this end's stream_reset offer. Both ends
+// must offer it for resets to be negotiated; see OptionClientConnStreamReset.
+func (eo *EndOptions) SetStreamReset(enabled bool) {
+	eo.StreamReset = &enabled
 }
 
 func (eo *EndOptions) SetRemoteRPCCheck() {
@@ -114,6 +125,9 @@ func MergeEndOptions(opts ...*EndOptions) *EndOptions {
 		}
 		if opt.WriteBufferSize > 0 {
 			eo.WriteBufferSize = opt.WriteBufferSize
+		}
+		if opt.StreamReset != nil {
+			eo.StreamReset = opt.StreamReset
 		}
 	}
 	return eo

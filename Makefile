@@ -28,3 +28,4 @@ vet:
 .PHONY: test-reset-pressure
 test-reset-pressure:
 	go test -race ./multiplexer -run 'TestReset' -count=10 -timeout=120s
+	go test -race ./test/integration -run 'TestReset|TestMalformedWindow' -count=5 -timeout=120s

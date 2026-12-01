@@ -85,6 +85,22 @@ func OptionClientConnBufferSize(read, write int) ClientConnOption {
 	}
 }
 
+// OptionClientConnStreamReset controls whether this client offers the
+// stream_reset capability in its ConnPacket. Disabling it is useful for
+// interop tests and for deployments that must not use stream termination;
+// the peer then sees no reset support and both sides independently settle on
+// "not negotiated".
+func OptionClientConnStreamReset(enabled bool) ClientConnOption {
+	return func(cc *ClientConn) error {
+		if enabled {
+			atomic.StoreUint32(&cc.resetEnabled, 1)
+		} else {
+			atomic.StoreUint32(&cc.resetEnabled, 0)
+		}
+		return nil
+	}
+}
+
 func NewClientConn(netconn net.Conn, opts ...ClientConnOption) (*ClientConn, error) {
 	return newClientConn(netconn, opts...)
 }
@@ -110,6 +126,7 @@ func newClientConn(netconn net.Conn, opts ...ClientConnOption) (*ClientConn, err
 			fsm:          yafsm.NewFSM(),
 			side:         geminio.InitiatorSide,
 			connOK:       true,
+			resetEnabled: 1,
 			monitorStop:  make(chan struct{}),
 			readInSize:   256,
 			writeOutSize: 256,
@@ -209,7 +226,9 @@ func (cc *ClientConn) initFSM() {
 
 func (cc *ClientConn) connect() error {
 	pkt := cc.pf.NewConnPacket(cc.clientID, true, cc.heartbeat, cc.meta)
-	pkt.ConnData.StreamReset = packet.StreamResetV1
+	if atomic.LoadUint32(&cc.resetEnabled) != 0 {
+		pkt.ConnData.StreamReset = packet.StreamResetV1
+	}
 	pkt.ConnData.FlowControl = packet.FlowControlV1
 	sync := cc.shub.New(pkt.PacketID, synchub.WithTimeout(10*time.Second))
 	cc.sendToWriteIn(pkt) //nolint:errcheck

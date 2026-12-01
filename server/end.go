@@ -66,6 +66,9 @@ func new(netcn net.Conn, opts ...*EndOptions) (geminio.End, error) {
 	if eo.ClientID != nil {
 		cnOpts = append(cnOpts, conn.OptionServerConnClientID(*eo.ClientID))
 	}
+	if eo.StreamReset != nil {
+		cnOpts = append(cnOpts, conn.OptionServerConnStreamReset(*eo.StreamReset))
+	}
 	cn, err = conn.NewServerConn(netcn, cnOpts...)
 	if err != nil {
 		goto ERR

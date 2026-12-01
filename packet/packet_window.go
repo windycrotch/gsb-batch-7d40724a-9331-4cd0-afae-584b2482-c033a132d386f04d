@@ -28,8 +28,8 @@ func NewWindowUpdatePacket(sessionID uint64, credit, packets uint32) *WindowUpda
 func (p *WindowUpdatePacket) SessionID() uint64      { return p.DialogueID }
 func (p *WindowUpdatePacket) SetSessionID(id uint64) { p.DialogueID = id }
 func (p *WindowUpdatePacket) Encode() ([]byte, error) {
-	if p.Credit == 0 || p.Packets == 0 {
-		return nil, ErrIllegalPacket
+	if err := p.validateEncode(); err != nil {
+		return nil, err
 	}
 	hdr, err := p.PacketHeader.Encode()
 	if err != nil {
@@ -42,6 +42,37 @@ func (p *WindowUpdatePacket) Encode() ([]byte, error) {
 	binary.BigEndian.PutUint32(hdr[10:], 16)
 	return append(hdr, data...), nil
 }
+
+// validateEncode only rejects the zero-credit form. The upper-bound check is a
+// decode-stage concern: locally accumulated returns are already bounded by the
+// per-dialogue window, and failing Encode would tear down the whole transport
+// for what can only be an internal bookkeeping bug.
+func (p *WindowUpdatePacket) validateEncode() error {
+	if p.Credit == 0 || p.Packets == 0 {
+		return ErrNonPositiveCredit
+	}
+	return nil
+}
+
+// validateDecode enforces the incremental-credit invariant. Both credits must
+// be positive, and neither may declare more than one full window: a legal peer
+// only ever returns capacity it previously consumed, so a larger increment can
+// never be honoured. Zero credit is especially dangerous because it would
+// silently withhold capacity and stall the peer's writer forever.
+func (p *WindowUpdatePacket) validateDecode() error {
+	if p.Credit == 0 || p.Packets == 0 {
+		return ErrNonPositiveCredit
+	}
+	if p.Credit > FlowWindowBytes || p.Packets > FlowWindowPackets {
+		return ErrIllegalPacket
+	}
+	return nil
+}
+
+func (p *WindowUpdatePacket) reject(err error) error {
+	return &StreamControlError{DialogueID: p.DialogueID, Typ: p.Typ, Err: err}
+}
+
 func (p *WindowUpdatePacket) Decode(data []byte) (uint32, error) {
 	if p.PacketLen != 16 {
 		return 0, ErrIllegalPacket
@@ -52,8 +83,8 @@ func (p *WindowUpdatePacket) Decode(data []byte) (uint32, error) {
 	p.DialogueID = binary.BigEndian.Uint64(data)
 	p.Credit = binary.BigEndian.Uint32(data[8:])
 	p.Packets = binary.BigEndian.Uint32(data[12:])
-	if p.Credit == 0 || p.Packets == 0 {
-		return 0, ErrIllegalPacket
+	if err := p.validateDecode(); err != nil {
+		return 0, p.reject(err)
 	}
 	return 16, nil
 }
