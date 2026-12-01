@@ -21,6 +21,12 @@ type Source interface {
 
 var ErrEOF = io.EOF
 
+// Factory creates audio sources for a request. Tests can provide their own
+// implementation to avoid touching the network.
+type Factory interface {
+	CreateFromURL(ctx context.Context, url string, startTimeMs int64, filters *filter.Filters) (Source, error)
+}
+
 type DefaultFactory struct{}
 
 func NewDefaultFactory() *DefaultFactory {

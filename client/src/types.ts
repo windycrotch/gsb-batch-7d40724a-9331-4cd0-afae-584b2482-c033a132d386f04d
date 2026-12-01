@@ -82,6 +82,7 @@ export interface VoiceUpdatePayload {
     channel_id: string;
     session_id: string;
     event: VoiceServerEvent;
+    migrate_id?: string;
 }
 
 export interface PlayPayload {
@@ -179,6 +180,7 @@ export interface MigrateReadyPayload {
     state: PlayerState;
     requester_id?: string;
     filters?: FiltersPayload;
+    migrate_id?: string;
 }
 
 export interface ClosePayload {

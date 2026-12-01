@@ -26,6 +26,7 @@ type VoiceUpdateData struct {
 	ChannelID snowflake.ID     `json:"channel_id"`
 	SessionID string           `json:"session_id"`
 	Event     VoiceServerEvent `json:"event"`
+	MigrateID string           `json:"migrate_id,omitempty"`
 }
 
 type PlayData struct {
@@ -110,6 +111,9 @@ type MigrateReadyData struct {
 	State       string          `json:"state"`
 	RequesterID string          `json:"requester_id,omitempty"`
 	Filters     *filter.Filters `json:"filters,omitempty"`
+	// MigrateID is echoed by the client in the follow-up voiceUpdate so the
+	// server can correlate the handoff with the migration that released it.
+	MigrateID string `json:"migrate_id,omitempty"`
 }
 
 type StatsResponse struct {

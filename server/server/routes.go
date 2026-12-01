@@ -104,14 +104,30 @@ func (s *Server) routePlay(client *Client, guildID snowflake.ID, w http.Response
 		slog.String("url", play.URL),
 	)
 
-	source, err := s.voiceManager.Play(context.Background(), client.sessionID, guildID, play.URL, play.StartTime, play.Filters)
+	// Reserve the playback generation before creating the source. If a
+	// stop, disconnect or migration happens while the source is being
+	// created, the reservation is invalidated and the play is rejected
+	// after the source is released, instead of overwriting newer state.
+	playbackID := player.PreparePlay()
+
+	source, err := s.voiceManager.Play(context.Background(), client.sessionID, guildID, play.URL, play.StartTime, playbackID, play.Filters)
 	if err != nil {
+		player.AbandonPlay()
 		s.logger.Error("playback failed", slog.Any("error", err))
 		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	player.SetPlayingState(play.URL, play.StartTime, play.RequesterID, play.Filters)
+	if !player.SetPlayingState(playbackID, play.URL, play.StartTime, play.RequesterID, play.Filters) {
+		// The player was released while the source was being prepared. Only
+		// release the connection this play started onto, never one a
+		// migration handoff may have established in the meantime.
+		if s.voiceManager.DisconnectPlayback(client.sessionID, guildID, playbackID) {
+			s.logger.Warn("released superseded play connection", slog.String("guild_id", guildID.String()))
+		}
+		writeJSON(w, http.StatusNotFound, protocol.ErrorResponse{Error: "player not found"})
+		return
+	}
 
 	client.send(protocol.Message{
 		Op: protocol.OpTrackStart,
@@ -141,7 +157,8 @@ func (s *Server) routePause(client *Client, guildID snowflake.ID, w http.Respons
 		return
 	}
 
-	player.SetPausedState(s.voiceManager.Position(client.sessionID, guildID))
+	position, _ := s.voiceManager.PositionAndPlayback(client.sessionID, guildID)
+	player.SetPausedState(position)
 
 	client.send(protocol.Message{
 		Op: protocol.OpPlayerUpdate,
@@ -167,9 +184,7 @@ func (s *Server) routeResume(client *Client, guildID snowflake.ID, w http.Respon
 		return
 	}
 
-	player.SetState(protocol.PlayerStatePlaying)
-	player.SetStartedAt(time.Now())
-	player.SetPosition(s.voiceManager.Position(client.sessionID, guildID))
+	player.SetResumedState(s.voiceManager.Position(client.sessionID, guildID))
 
 	client.send(protocol.Message{
 		Op: protocol.OpPlayerUpdate,
@@ -189,13 +204,18 @@ func (s *Server) routeStop(client *Client, guildID snowflake.ID, w http.Response
 		return
 	}
 
+	// Capture the playback being stopped before touching the connection.
+	// The stop path claims its end event; the idle transition below only
+	// clears state for the same playback.
+	stoppedPlaybackID := player.GetActivePlaybackID()
+
 	if err := s.voiceManager.Stop(client.sessionID, guildID); err != nil {
 		s.logger.Error("failed to stop", slog.Any("error", err))
 		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{Error: err.Error()})
 		return
 	}
 
-	player.SetIdleState()
+	player.SetIdleStateAfterStop(stoppedPlaybackID)
 
 	client.send(protocol.Message{
 		Op: protocol.OpPlayerUpdate,
@@ -233,8 +253,7 @@ func (s *Server) routeSeek(client *Client, guildID snowflake.ID, w http.Response
 		return
 	}
 
-	player.SetPosition(s.voiceManager.Position(client.sessionID, guildID))
-	player.SetStartedAt(time.Now())
+	player.SetSeekPosition(s.voiceManager.Position(client.sessionID, guildID))
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -242,11 +261,20 @@ func (s *Server) routeSeek(client *Client, guildID snowflake.ID, w http.Response
 func (s *Server) routeDisconnect(client *Client, guildID snowflake.ID, w http.ResponseWriter, _ *http.Request) {
 	s.logger.Info("processing disconnect", slog.String("guild_id", guildID.String()))
 
+	// Releasing the player is what makes the disconnect idempotent: a
+	// repeated or late disconnect for an already released guild finds
+	// nothing to do and therefore neither emits another event nor touches
+	// a connection that may already belong to a newer player.
+	released := client.removePlayer(guildID)
+
 	if err := s.voiceManager.Disconnect(client.sessionID, guildID); err != nil {
 		s.logger.Error("failed to disconnect", slog.Any("error", err))
 	}
 
-	client.removePlayer(guildID)
+	if !released {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 
 	client.send(protocol.Message{
 		Op: protocol.OpVoiceDisconnect,

@@ -25,8 +25,15 @@ type Connection struct {
 	voiceConn       voice.Conn
 	targetVoiceConn voice.Conn
 
+	newVoiceConn voice.ConnCreateFunc
+
+	// playbackID changes with every play request so a terminated source can
+	// be matched against the playback it belongs to. A stop that races with
+	// a play therefore cannot emit an end event for the wrong playback.
+	playbackID uint64
+
 	source       source.Source
-	onTrackEnd   func(src source.Source, reason string, err error)
+	onTrackEnd   func(playbackID uint64, src source.Source, reason string, err error)
 	onDisconnect func()
 	paused       atomic.Bool
 	closed       atomic.Bool
@@ -46,8 +53,9 @@ func NewConnection(
 	userID, guildID, channelID snowflake.ID,
 	sessionID string,
 	voiceServerEvent protocol.VoiceServerEvent,
-	onTrackEnd func(src source.Source, reason string, err error),
+	onTrackEnd func(playbackID uint64, src source.Source, reason string, err error),
 	onDisconnect func(),
+	newVoiceConn voice.ConnCreateFunc,
 ) (*Connection, error) {
 	conn := &Connection{
 		logger:       logger,
@@ -56,6 +64,7 @@ func NewConnection(
 		userID:       userID,
 		onTrackEnd:   onTrackEnd,
 		onDisconnect: onDisconnect,
+		newVoiceConn: newVoiceConn,
 		stopChan:     make(chan struct{}),
 	}
 
@@ -87,7 +96,7 @@ func (c *Connection) setupVoiceConn(ctx context.Context, channelID snowflake.ID,
 	c.mutex.Unlock()
 
 	var vc voice.Conn
-	vc = voice.NewConn(
+	vc = c.newVoiceConn(
 		c.guildID,
 		c.userID,
 		func(ctx context.Context, guildID snowflake.ID, channelID *snowflake.ID, selfMute, selfDeaf bool) error {
@@ -256,21 +265,26 @@ func (c *Connection) HandleVoiceUpdate(ctx context.Context, channelID snowflake.
 	return c.setupVoiceConn(ctx, channelID, sessionID, event)
 }
 
-func (c *Connection) Play(ctx context.Context, src source.Source) error {
+// Play starts the given source as a new playback generation. Callbacks from
+// any older source are reported with the generation they belong to, which
+// lets the owner distinguish a genuine end from a superseded one.
+func (c *Connection) Play(ctx context.Context, src source.Source, playbackID uint64) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
 	if c.source != nil {
 		oldSource := c.source
+		oldPlaybackID := c.playbackID
 		c.source = nil
 		oldSource.Close()
 
 		if c.onTrackEnd != nil {
-			c.onTrackEnd(oldSource, protocol.TrackEndReasonReplaced, nil)
+			c.onTrackEnd(oldPlaybackID, oldSource, protocol.TrackEndReasonReplaced, nil)
 		}
 	}
 
 	c.source = src
+	c.playbackID = playbackID
 	c.paused.Store(false)
 
 	select {
@@ -290,11 +304,22 @@ func (c *Connection) Pause() {
 	c.paused.Store(true)
 }
 
+// Resume restarts frame delivery. The playback id does not change on
+// resume; the player's clock bookkeeping (position/startedAt) handles the
+// pause offset, so no end event is expected or produced here.
 func (c *Connection) Resume() {
 	c.paused.Store(false)
 }
 
 func (c *Connection) Stop() {
+	c.stopSource(protocol.TrackEndReasonStopped)
+}
+
+// stopSource detaches the current playback (if any) and reports its end.
+// Detaching under the lock with the generation captured ensures the end
+// event is emitted exactly once even if Stop races with handleTrackEnd.
+// A playback id of 0 means no playback existed.
+func (c *Connection) stopSource(reason string) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
@@ -304,13 +329,18 @@ func (c *Connection) Stop() {
 		close(c.stopChan)
 	}
 
-	if c.source != nil {
-		oldSource := c.source
-		c.source = nil
-		oldSource.Close()
-		if c.onTrackEnd != nil {
-			c.onTrackEnd(oldSource, protocol.TrackEndReasonStopped, nil)
-		}
+	if c.source == nil {
+		return
+	}
+
+	oldSource := c.source
+	oldPlaybackID := c.playbackID
+	c.source = nil
+	c.playbackID = 0
+	oldSource.Close()
+
+	if c.onTrackEnd != nil {
+		c.onTrackEnd(oldPlaybackID, oldSource, reason, nil)
 	}
 }
 
@@ -321,6 +351,7 @@ func (c *Connection) handleTrackEnd(src source.Source, err error) {
 		return
 	}
 	c.source = nil
+	playbackID := c.playbackID
 	c.mutex.Unlock()
 
 	reason := protocol.TrackEndReasonFinished
@@ -331,7 +362,7 @@ func (c *Connection) handleTrackEnd(src source.Source, err error) {
 	src.Close()
 
 	if c.onTrackEnd != nil {
-		c.onTrackEnd(src, reason, err)
+		c.onTrackEnd(playbackID, src, reason, err)
 	}
 }
 
@@ -371,6 +402,24 @@ func (c *Connection) provideOpusFrame(src source.Source) ([]byte, error) {
 	return frame, err
 }
 
+// detachSource releases the source of a connection that is going away
+// without emitting an end event. The owner has already released the player
+// that would receive the event, so emitting one would only be dropped; the
+// source still has to be closed.
+func (c *Connection) detachSource() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if c.source == nil {
+		return
+	}
+
+	oldSource := c.source
+	c.source = nil
+	c.playbackID = 0
+	oldSource.Close()
+}
+
 func (c *Connection) SeekTo(positionMs int64) error {
 	c.mutex.Lock()
 	source := c.source
@@ -395,13 +444,35 @@ func (c *Connection) Position() int64 {
 	return source.Position()
 }
 
+// ownsPlayback reports whether the given generation is the playback this
+// connection is currently playing. It lets a caller release the connection
+// it started without touching one that a migration already replaced.
+func (c *Connection) ownsPlayback(playbackID uint64) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.playbackID != 0 && c.playbackID == playbackID
+}
+
+func (c *Connection) positionAndPlayback() (int64, uint64) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if c.source == nil {
+		return 0, 0
+	}
+
+	return c.source.Position(), c.playbackID
+}
+
 func (c *Connection) Close() {
 	if c.closed.Swap(true) {
 		return
 	}
 
 	c.cancelStaleTimer()
-	c.Stop()
+	// Report the still-playing source as stopped while the owner can still
+	// see the connection, so ending it does not race with its removal.
+	c.stopSource(protocol.TrackEndReasonStopped)
 
 	c.mutex.Lock()
 	if c.setupCancel != nil {

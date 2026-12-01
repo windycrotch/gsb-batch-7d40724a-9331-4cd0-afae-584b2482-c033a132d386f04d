@@ -436,21 +436,31 @@ export class Player {
                 guild_id: this.#guildId,
                 channel_id: this.#voiceState.channelId,
                 session_id: this.#voiceState.sessionId,
-                event: this.#voiceState.event
+                event: this.#voiceState.event,
+                ...(data.migrate_id !== undefined && { migrate_id: data.migrate_id })
             });
         }
 
-        if (data.state === PlayerState.Playing && data.url) {
+        if (data.url && (data.state === PlayerState.Playing || data.state === PlayerState.Paused)) {
             const onVoiceConnect = (event: VoiceConnectPayload) => {
                 if (event.guild_id !== this.#guildId) return;
                 this.#node.off(EventName.VoiceConnect, onVoiceConnect);
 
-                void this.#node.sendPlay(this.#guildId, {
-                    url: data.url,
-                    start_time: data.position,
-                    ...(data.requester_id !== undefined && { requester_id: data.requester_id }),
-                    ...(data.filters !== undefined && { filters: data.filters })
-                });
+                const resumePaused = async () => {
+                    await this.#node.sendPlay(this.#guildId, {
+                        url: data.url,
+                        start_time: data.position,
+                        ...(data.requester_id !== undefined && { requester_id: data.requester_id }),
+                        ...(data.filters !== undefined && { filters: data.filters })
+                    });
+
+                    if (data.state !== PlayerState.Paused) return;
+                    await this.#node.sendPause(this.#guildId);
+                };
+
+                void unwrap(resumePaused());
+
+                void unwrap(resumePaused());
             };
 
             this.#node.on(EventName.VoiceConnect, onVoiceConnect);

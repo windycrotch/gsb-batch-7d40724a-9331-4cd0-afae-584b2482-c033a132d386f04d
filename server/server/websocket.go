@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
@@ -15,6 +16,10 @@ import (
 	"github.com/shi-gg/linkdave/server/protocol"
 	"github.com/shi-gg/linkdave/server/voice"
 )
+
+// MIGRATE_TOKEN_TTL bounds how long a released migration handoff may be
+// claimed. Longer than the drain deadline so a slow client is not punished.
+const MIGRATE_TOKEN_TTL = 2 * time.Minute
 
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
@@ -34,6 +39,23 @@ type Server struct {
 	drainMu      sync.RWMutex
 	version      string
 	password     string
+
+	// disableStatsTicker is set by tests to keep the message stream
+	// deterministic.
+	disableStatsTicker bool
+
+	// migrations correlates a voice handoff that was released by a
+	// migration with the voiceUpdate the client is expected to send for
+	// it. A forgotten, repeated or late migration therefore cannot claim a
+	// voice connection it does not own. The token is only accepted once.
+	migrations   map[string]migrateToken
+	migrationsMu sync.Mutex
+	migrationSeq uint64
+}
+
+type migrateToken struct {
+	token    string
+	issuedAt time.Time
 }
 
 func NewServer(logger *slog.Logger, voiceManager *voice.Manager, version string, password string) *Server {
@@ -44,9 +66,12 @@ func NewServer(logger *slog.Logger, voiceManager *voice.Manager, version string,
 		startTime:    time.Now(),
 		version:      version,
 		password:     password,
+		migrations:   make(map[string]migrateToken),
 	}
 	voiceManager.SetEventHandler(s)
-	s.startTickers()
+	if !s.disableStatsTicker {
+		s.startTickers()
+	}
 	return s
 }
 
@@ -72,14 +97,18 @@ func (s *Server) sendStats() {
 	}
 }
 
-func (s *Server) OnTrackEnd(sessionID string, guildID snowflake.ID, src source.Source, reason string) {
+func (s *Server) OnTrackEnd(sessionID string, guildID snowflake.ID, playbackID uint64, src source.Source, reason string) {
 	client := s.getClientBySession(sessionID)
 	if client == nil {
 		return
 	}
 
 	player := client.getPlayer(guildID)
-	if player == nil {
+	if player == nil || player.GetActivePlaybackID() != playbackID {
+		// The playback already ended, was replaced, was stopped, migrated or
+		// never reached the player model. Emitting another end event here
+		// would duplicate a notification or resurrect idle state over newer
+		// activity, so the callback is dropped.
 		return
 	}
 
@@ -89,8 +118,9 @@ func (s *Server) OnTrackEnd(sessionID string, guildID snowflake.ID, src source.S
 		RequesterID: player.GetRequesterID(),
 	}
 
-	if reason != protocol.TrackEndReasonReplaced && reason != protocol.TrackEndReasonStopped {
-		player.SetIdleState()
+	toIdle := reason != protocol.TrackEndReasonReplaced && reason != protocol.TrackEndReasonStopped
+	if !player.ClaimTrackEnd(playbackID, toIdle) {
+		return
 	}
 
 	client.send(protocol.Message{
@@ -136,7 +166,13 @@ func (s *Server) OnVoiceDisconnected(sessionID string, guildID snowflake.ID) {
 		return
 	}
 
-	client.removePlayer(guildID)
+	// The player may already have been released by a migration or a
+	// requested disconnect. Those paths deliberately released the voice
+	// connection and must not be turned back into an unexpected
+	// connection_loss event.
+	if !client.removePlayer(guildID) {
+		return
+	}
 
 	client.send(protocol.Message{
 		Op: protocol.OpVoiceDisconnect,
@@ -242,9 +278,20 @@ func (s *Server) handleVoiceUpdate(client *Client, data json.RawMessage) {
 		return
 	}
 
+	migrated := update.MigrateID != "" && s.consumeMigrateToken(client.sessionID, update.GuildID, update.MigrateID)
+	if s.IsDraining() && !migrated {
+		// Draining nodes accept no new voice sessions. The migration
+		// handoff of an already attached player is the only exception, and
+		// it is only honoured when the client echoes the token issued for
+		// that guild.
+		s.rejectVoiceUpdate(client, update.GuildID, "node is draining")
+		return
+	}
+
 	s.logger.Info("voice update received",
 		slog.String("guild_id", update.GuildID.String()),
 		slog.String("channel_id", update.ChannelID.String()),
+		slog.Bool("migrated", migrated),
 	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -253,19 +300,7 @@ func (s *Server) handleVoiceUpdate(client *Client, data json.RawMessage) {
 	err := s.voiceManager.Connect(ctx, client.sessionID, update.ClientID, update.GuildID, update.ChannelID, update.SessionID, update.Event)
 	if err != nil {
 		s.logger.Error("failed to connect to voice", slog.Any("error", err))
-		client.removePlayer(update.GuildID)
-		if disconnectErr := s.voiceManager.Disconnect(client.sessionID, update.GuildID); disconnectErr != nil {
-			s.logger.Error("failed to clean up failed voice connection", slog.Any("error", disconnectErr))
-		}
-
-		client.send(protocol.Message{
-			Op: protocol.OpVoiceDisconnect,
-			Data: protocol.VoiceDisconnectData{
-				GuildID: update.GuildID,
-				Reason:  protocol.DisconnectReasonConnectionFailed,
-			},
-		})
-
+		s.rejectVoiceUpdate(client, update.GuildID, protocol.DisconnectReasonConnectionFailed)
 		return
 	}
 
@@ -281,6 +316,67 @@ func (s *Server) handleVoiceUpdate(client *Client, data json.RawMessage) {
 	})
 }
 
+func (s *Server) rejectVoiceUpdate(client *Client, guildID snowflake.ID, reason string) {
+	client.removePlayer(guildID)
+	if err := s.voiceManager.Disconnect(client.sessionID, guildID); err != nil {
+		s.logger.Error("failed to clean up rejected voice connection", slog.Any("error", err))
+	}
+
+	client.send(protocol.Message{
+		Op: protocol.OpVoiceDisconnect,
+		Data: protocol.VoiceDisconnectData{
+			GuildID: guildID,
+			Reason:  reason,
+		},
+	})
+}
+
+func migrateTokenKey(sessionID string, guildID snowflake.ID) string {
+	return sessionID + ":" + guildID.String()
+}
+
+func (s *Server) issueMigrateToken(sessionID string, guildID snowflake.ID) string {
+	s.migrationsMu.Lock()
+	defer s.migrationsMu.Unlock()
+
+	s.pruneMigrateTokensLocked()
+
+	s.migrationSeq++
+	token := strconv.FormatUint(s.migrationSeq, 36)
+	s.migrations[migrateTokenKey(sessionID, guildID)] = migrateToken{token: token, issuedAt: time.Now()}
+	return token
+}
+
+func (s *Server) consumeMigrateToken(sessionID string, guildID snowflake.ID, token string) bool {
+	s.migrationsMu.Lock()
+	defer s.migrationsMu.Unlock()
+
+	s.pruneMigrateTokensLocked()
+
+	key := migrateTokenKey(sessionID, guildID)
+	pending, ok := s.migrations[key]
+	if !ok {
+		return false
+	}
+
+	// Tokens are single-use: whatever the outcome, the handoff is finished.
+	delete(s.migrations, key)
+
+	if pending.token != token {
+		return false
+	}
+
+	return time.Since(pending.issuedAt) <= MIGRATE_TOKEN_TTL
+}
+
+func (s *Server) pruneMigrateTokensLocked() {
+	for key, pending := range s.migrations {
+		if time.Since(pending.issuedAt) > MIGRATE_TOKEN_TTL {
+			delete(s.migrations, key)
+		}
+	}
+}
+
 func (s *Server) handlePlayerMigrate(client *Client, data json.RawMessage) {
 	var migrate protocol.PlayerMigrateData
 	if err := json.Unmarshal(data, &migrate); err != nil {
@@ -294,28 +390,55 @@ func (s *Server) handlePlayerMigrate(client *Client, data json.RawMessage) {
 		return
 	}
 
-	url, position, state, requesterID, filters := player.GetMigrateData()
-	filters = filters.Normalize()
+	s.migratePlayer(client, player)
+}
+
+func (s *Server) migratePlayer(client *Client, player *Player) {
+	guildID := player.guildID
+
+	sourcePosition, sourcePlaybackID := s.voiceManager.PositionAndPlayback(client.sessionID, guildID)
+
+	// Detach the player and discard any in-flight play reservation before
+	// reporting state: the committed playback is what is handed over, and a
+	// play that is still creating its source must not resurrect the player
+	// afterwards. The voice connection is only released if the player was
+	// still attached, so a duplicate migration never tears down a connection
+	// that belongs to a newer player and a migration for a released player
+	// cannot recreate one.
+	if !client.removePlayer(guildID) {
+		return
+	}
+
+	url, position, state, requesterID, filters := player.TakeMigrationState(sourcePosition, sourcePlaybackID)
+
+	migrateID := ""
+	if s.voiceManager.HasConnection(client.sessionID, guildID) {
+		migrateID = s.issueMigrateToken(client.sessionID, guildID)
+	}
+
+	if err := s.voiceManager.Disconnect(client.sessionID, guildID); err != nil {
+		s.logger.Error("failed to release voice connection on migration", slog.Any("error", err))
+	}
+
 	client.send(protocol.Message{
 		Op: protocol.OpMigrateReady,
 		Data: protocol.MigrateReadyData{
-			GuildID:     migrate.GuildID,
+			GuildID:     guildID,
 			URL:         url,
 			Position:    position,
 			State:       state,
 			RequesterID: requesterID,
 			Filters:     filters,
+			MigrateID:   migrateID,
 		},
 	})
 
 	s.logger.Info("player migration state sent",
-		slog.String("guild_id", migrate.GuildID.String()),
+		slog.String("guild_id", guildID.String()),
 		slog.String("url", url),
+		slog.Int64("position", position),
+		slog.String("state", state),
 	)
-
-	// Remove the player so the old voice connection cleanup
-	// doesn't send a misleading voiceDisconnect to the client.
-	client.removePlayer(migrate.GuildID)
 }
 
 func (s *Server) GetStats() protocol.StatsData {

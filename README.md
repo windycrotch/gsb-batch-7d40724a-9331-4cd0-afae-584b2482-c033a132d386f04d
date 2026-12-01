@@ -190,9 +190,11 @@ Linkdave is built for high availability. When a server node needs to shut down (
 
 1. **Draining Mode:** Upon receiving a `SIGINT` or `SIGTERM`, the Linkdave server enters "draining" mode. It stops accepting new players and broadcasts a `NodeDraining` message via the WebSocket to all connected clients.
 2. **Client Handoff:** Clients intercept this event and search for an available fallback node from the pool.
-3. **State Transfer:** The client initiates a `PlayerMigrate` handshake, and transfers the track URL, exact timestamp position, volume, and Discord voice session parameters to the new target node.
-4. **Playback Resumes:** Once the new node takes over the voice UDP connection, playback resumes transparently.
+3. **State Transfer:** The client initiates a `PlayerMigrate` handshake. The server replies with `MigrateReady` containing the track URL, the exact playback position at the moment of migration, the playing/paused state, the requester id, the filters, and a `migrate_id` that authorizes the follow-up `voiceUpdate`. The player and its voice connection are released at that point, so the node's player count drops immediately.
+4. **Playback Resumes:** Once the new node takes over the voice UDP connection, playback resumes transparently. If the player is handed back to the draining node, the client echoes the `migrate_id` in its `voiceUpdate`; while draining, a `voiceUpdate` without a valid, unused token is rejected.
 5. **Zero Downtime:** The draining server waits until its tracked player count drops to zero (or hits a 30-second hard timeout deadline) before fully powering off, ensuring no track is ever forcefully interrupted.
+
+Migration handshake is idempotent: repeating or sending a `PlayerMigrate` after the player was released does not recreate a player, and repeated/late `stop`, `disconnect` or playback events cannot push the count below zero or emit duplicate `trackEnd`/`voiceDisconnect` notifications.
 
 The gap between closing the UDP connection on the old node and sending the first opus frame from the new node is under 500ms, providing a near-seamless experience for listeners.
 

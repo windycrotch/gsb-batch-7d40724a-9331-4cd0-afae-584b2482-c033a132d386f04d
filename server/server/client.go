@@ -30,6 +30,27 @@ type Player struct {
 	startedAt   time.Time
 	requesterID string
 	filters     *filter.Filters
+
+	// playbackID is a monotonically increasing reservation counter. Play
+	// requests bump it before creating the audio source so a concurrent
+	// stop, disconnect or migration can invalidate the reservation.
+	//
+	// activePlaybackID identifies the playback that is actually committed
+	// and running on the voice connection. Termination callbacks carry that
+	// id, which is how late events from superseded playback are recognised
+	// and dropped. While a play is preparing, committed stays false so a
+	// migration cannot hand out a half-written track.
+	playbackID       uint64
+	activePlaybackID uint64
+	committed        bool
+	// detached marks a player that was released by migration or disconnect.
+	// A play still in flight at that moment must not commit onto the
+	// detached object and re-create a trackStart for a released player.
+	detached bool
+	// terminatedPlaybackID records the last playback generation that already
+	// produced a track end event, preventing a second end event from being
+	// sent for the same playback.
+	terminatedPlaybackID uint64
 }
 
 type Client struct {
@@ -160,10 +181,19 @@ func (c *Client) getPlayer(guildID snowflake.ID) *Player {
 	return c.players[guildID]
 }
 
-func (c *Client) removePlayer(guildID snowflake.ID) {
+// removePlayer detaches the player from the client and reports whether it
+// existed. Callers that must release the voice connection exactly once rely
+// on the return value: a repeated migration or disconnect finds nil and
+// therefore does not tear down a connection that belongs to a newer player.
+func (c *Client) removePlayer(guildID snowflake.ID) bool {
 	c.playersMu.Lock()
 	defer c.playersMu.Unlock()
+
+	if _, ok := c.players[guildID]; !ok {
+		return false
+	}
 	delete(c.players, guildID)
+	return true
 }
 
 func (c *Client) destroyAllPlayers() {
@@ -186,46 +216,10 @@ func (p *Player) GetState() string {
 	return p.state
 }
 
-func (p *Player) SetState(state string) {
-	p.mutex.Lock()
-	p.state = state
-	p.mutex.Unlock()
-}
-
-func (p *Player) GetCurrentURL() string {
+func (p *Player) GetActivePlaybackID() uint64 {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
-	return p.currentURL
-}
-
-func (p *Player) SetCurrentURL(url string) {
-	p.mutex.Lock()
-	p.currentURL = url
-	p.mutex.Unlock()
-}
-
-func (p *Player) GetPosition() int64 {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	return p.position
-}
-
-func (p *Player) SetPosition(pos int64) {
-	p.mutex.Lock()
-	p.position = pos
-	p.mutex.Unlock()
-}
-
-func (p *Player) GetStartedAt() time.Time {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	return p.startedAt
-}
-
-func (p *Player) SetStartedAt(t time.Time) {
-	p.mutex.Lock()
-	p.startedAt = t
-	p.mutex.Unlock()
+	return p.activePlaybackID
 }
 
 func (p *Player) GetChannelID() snowflake.ID {
@@ -240,15 +234,47 @@ func (p *Player) SetChannelID(id snowflake.ID) {
 	p.mutex.Unlock()
 }
 
-func (p *Player) SetPlayingState(url string, position int64, requesterID string, filters *filter.Filters) {
+// SetPlayingState records a committed playback under a previously reserved
+// generation (see PreparePlay).
+func (p *Player) SetPlayingState(playbackID uint64, url string, position int64, requesterID string, filters *filter.Filters) bool {
 	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.detached || p.playbackID != playbackID {
+		return false
+	}
+
 	p.state = protocol.PlayerStatePlaying
 	p.currentURL = url
 	p.position = position
 	p.startedAt = time.Now()
 	p.requesterID = requesterID
 	p.filters = filters.Normalize()
-	p.mutex.Unlock()
+	p.activePlaybackID = playbackID
+	p.committed = true
+	return true
+}
+
+// PreparePlay invalidates the current playback generation and marks the
+// player uncommitted: a migration arriving while the source is still being
+// built must not hand out a half-written track. It returns the generation
+// that the play must commit with.
+func (p *Player) PreparePlay() uint64 {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.playbackID++
+	p.committed = false
+	return p.playbackID
+}
+
+// AbandonPlay drops a reserved generation without touching the committed
+// playback state, so a source that failed to start leaves the previous
+// track (if any) exactly as it was.
+func (p *Player) AbandonPlay() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.playbackID++
+	p.committed = true
 }
 
 func (p *Player) GetRequesterID() string {
@@ -263,27 +289,108 @@ func (p *Player) SetRequesterID(id string) {
 	p.mutex.Unlock()
 }
 
+// SetIdleState moves the player to idle and invalidates any playback that
+// is still running, so a later end callback from it is dropped as stale.
 func (p *Player) SetIdleState() {
 	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.playbackID++
+	p.activePlaybackID = 0
+	p.committed = true
+	p.clearPlaybackLocked()
+}
+
+func (p *Player) clearPlaybackLocked() {
 	p.state = protocol.PlayerStateIdle
 	p.currentURL = ""
+	p.position = 0
 	p.requesterID = ""
-	p.mutex.Unlock()
+	p.filters = nil
+	p.startedAt = time.Time{}
+}
+
+// ClaimTrackEnd reports whether an end callback belongs to the current
+// playback and has not been reported yet. When toIdle is set the player also
+// transitions to idle in the same critical section. The generation and the
+// terminated marker together ensure that a superseded playback cannot reset
+// a newer state and that the same playback never emits two end events.
+func (p *Player) ClaimTrackEnd(playbackID uint64, toIdle bool) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.activePlaybackID != playbackID || p.terminatedPlaybackID == playbackID {
+		return false
+	}
+
+	p.terminatedPlaybackID = playbackID
+	if toIdle {
+		p.clearPlaybackLocked()
+	}
+	return true
 }
 
 func (p *Player) SetPausedState(position int64) {
 	p.mutex.Lock()
 	p.state = protocol.PlayerStatePaused
 	p.position = position
+	p.startedAt = time.Time{}
 	p.mutex.Unlock()
 }
 
-func (p *Player) GetMigrateData() (url string, position int64, state string, requesterID string, filters *filter.Filters) {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	calculatedPos := p.position
-	if p.state == protocol.PlayerStatePlaying {
-		calculatedPos = time.Since(p.startedAt).Milliseconds() + p.position
+// SetIdleStateAfterStop transitions to idle after an explicit stop. The stop
+// is authoritative for that playback, so the state is cleared even if the
+// end event for it was never emitted.
+func (p *Player) SetIdleStateAfterStop(playbackID uint64) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.activePlaybackID != playbackID {
+		return
 	}
-	return p.currentURL, calculatedPos, p.state, p.requesterID, p.filters
+	p.activePlaybackID = 0
+	p.clearPlaybackLocked()
+}
+
+// SetSeekPosition rebases the playback clock after a seek without changing
+// the playing/paused state.
+func (p *Player) SetSeekPosition(position int64) {
+	p.mutex.Lock()
+	p.position = position
+	if p.state == protocol.PlayerStatePlaying {
+		p.startedAt = time.Now()
+	}
+	p.mutex.Unlock()
+}
+
+func (p *Player) SetResumedState(position int64) {
+	p.mutex.Lock()
+	p.state = protocol.PlayerStatePlaying
+	p.position = position
+	p.startedAt = time.Now()
+	p.committed = true
+	p.mutex.Unlock()
+}
+
+// TakeMigrationState marks the player detached, invalidates any in-flight
+// play, and returns the committed state to hand over elsewhere.
+//
+// The committed fields are only written when a play commits, so they are
+// safe to read while a play is still preparing; the in-flight reservation
+// is discarded so it can never resurface on the detached player. The
+// position uses the voice connection's authoritative value when it belongs
+// to the same playback, otherwise the player's own clock.
+func (p *Player) TakeMigrationState(sourcePosition int64, sourcePlaybackID uint64) (url string, position int64, state string, requesterID string, filters *filter.Filters) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	p.detached = true
+	p.playbackID++
+
+	position = p.position
+	if p.state == protocol.PlayerStatePlaying && !p.startedAt.IsZero() {
+		position = time.Since(p.startedAt).Milliseconds() + p.position
+	}
+	if sourcePlaybackID != 0 && sourcePlaybackID == p.activePlaybackID {
+		position = sourcePosition
+	}
+	return p.currentURL, position, p.state, p.requesterID, p.filters.Normalize()
 }

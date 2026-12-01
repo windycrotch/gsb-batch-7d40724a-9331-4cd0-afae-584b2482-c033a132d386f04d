@@ -15,7 +15,37 @@ import (
 	"github.com/shi-gg/linkdave/server/voice"
 )
 
-const DRAIN_TIMEOUT_SEC = 30
+const (
+	DRAIN_TIMEOUT_SEC  = 30
+	POLL_INTERVAL      = 500 * time.Millisecond
+	SHUTDOWN_GRACE_SEC = 5
+)
+
+// playerCounter is the subset of the server the drain loop needs.
+type playerCounter interface {
+	PlayerCount() int
+}
+
+// waitForDrain blocks until no players remain or the deadline expires.
+// It reports an error on timeout so the caller can log a forced shutdown.
+func waitForDrain(ctx context.Context, players playerCounter, interval time.Duration, logger *slog.Logger) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			remaining := players.PlayerCount()
+			if remaining == 0 {
+				logger.Info("all players migrated successfully")
+				return nil
+			}
+			logger.Info("waiting for player migration", slog.Int("remaining_players", remaining))
+		}
+	}
+}
 
 var (
 	version  = ""
@@ -74,26 +104,11 @@ func main() {
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), DRAIN_TIMEOUT_SEC*time.Second)
 	defer drainCancel()
 
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-DrainLoop:
-	for {
-		select {
-		case <-drainCtx.Done():
-			logger.Warn("drain timeout reached, forcing shutdown")
-			break DrainLoop
-		case <-ticker.C:
-			playerCount := server.PlayerCount()
-			if playerCount == 0 {
-				logger.Info("all players migrated successfully")
-				break DrainLoop
-			}
-			logger.Info("waiting for player migration", slog.Int("remaining_players", playerCount))
-		}
+	if err := waitForDrain(drainCtx, server, POLL_INTERVAL, logger); err != nil {
+		logger.Warn("drain timeout reached, forcing shutdown")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), SHUTDOWN_GRACE_SEC*time.Second)
 	defer cancel()
 
 	logger.Info("shutting down servers...")
