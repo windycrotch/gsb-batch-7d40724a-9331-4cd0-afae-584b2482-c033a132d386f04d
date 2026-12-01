@@ -238,6 +238,12 @@ type JWTConfig struct {
 	RefreshTokenTTL time.Duration
 	SystemSecrets   []string // Comma-separated in env; newest first for rotation.
 	Audience        []string // JWT_AUDIENCE: comma-separated aud values for access tokens; empty means no aud claim.
+	// RefreshReuseLeeway (REFRESH_REUSE_LEEWAY, default 5s) is how long after
+	// rotation a second presentation of the same refresh token is treated as a
+	// benign client retry (rejected, without revoking the subject's other
+	// sessions). Beyond it, the token is treated as copied and every refresh
+	// token of the subject is revoked. Zero falls back to the built-in 5s.
+	RefreshReuseLeeway time.Duration
 	// AudienceEnforce gates aud validation in ValidateToken (JWT_AUDIENCE_ENFORCE,
 	// GH-506). Default false: existing consumers (e.g. Pointer, integrated
 	// before per-app audiences existed) keep validating tokens regardless of
@@ -654,6 +660,15 @@ func loadJWT(l *loader) (JWTConfig, error) {
 		return JWTConfig{}, fmt.Errorf("REFRESH_TOKEN_TTL: %w", err)
 	}
 
+	leewayStr := l.optStr("REFRESH_REUSE_LEEWAY", "5s")
+	leeway, err := parseDuration(leewayStr)
+	if err != nil {
+		return JWTConfig{}, fmt.Errorf("REFRESH_REUSE_LEEWAY: %w", err)
+	}
+	if leeway < 0 {
+		return JWTConfig{}, fmt.Errorf("REFRESH_REUSE_LEEWAY: must not be negative")
+	}
+
 	secretsRaw := l.requireStr("SYSTEM_SECRETS")
 	secrets := splitCSV(secretsRaw)
 
@@ -670,13 +685,14 @@ func loadJWT(l *loader) (JWTConfig, error) {
 	}
 
 	return JWTConfig{
-		PrivateKeyPath:  jwtKeyPath,
-		Algorithm:       jwtAlg,
-		AccessTokenTTL:  accessTTL,
-		RefreshTokenTTL: refreshTTL,
-		SystemSecrets:   secrets,
-		Audience:        audience,
-		AudienceEnforce: audienceEnforce,
+		PrivateKeyPath:     jwtKeyPath,
+		Algorithm:          jwtAlg,
+		AccessTokenTTL:     accessTTL,
+		RefreshTokenTTL:    refreshTTL,
+		RefreshReuseLeeway: leeway,
+		SystemSecrets:      secrets,
+		Audience:           audience,
+		AudienceEnforce:    audienceEnforce,
 	}, nil
 }
 

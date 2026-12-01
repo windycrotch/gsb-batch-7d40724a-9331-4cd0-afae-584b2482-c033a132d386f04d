@@ -224,6 +224,7 @@ All configuration is via environment variables. See [`internal/config/config.go`
 | `JWT_ALGORITHM` | `ES256` | JWT signing algorithm (`ES256` or `EdDSA`) |
 | `ACCESS_TOKEN_TTL` | `15m` | Access token lifetime |
 | `REFRESH_TOKEN_TTL` | `7d` | Refresh token lifetime |
+| `REFRESH_REUSE_LEEWAY` | `5s` | Window after a refresh token rotates during which re-presenting the old token is treated as a benign client retry (request rejected, other sessions untouched). Past it, a replay is treated as a copied token and revokes every refresh token of the user (audited as `token_revoke` / `refresh_token_reuse`). See [Refresh-token rotation](#refresh-token-rotation-grace-and-reuse). |
 | `ARGON2_MEMORY` | `19456` | Argon2id memory in KiB |
 | `ARGON2_TIME` | `2` | Argon2id iterations |
 | `ARGON2_PARALLELISM` | `1` | Argon2id parallelism |
@@ -265,8 +266,38 @@ All configuration is via environment variables. See [`internal/config/config.go`
 | `JWT_AUDIENCE` | _(empty)_ | Comma-separated `aud` values stamped on issued access tokens. Empty/unset means no `aud` claim. Service-wide default; a client's `audience` field (admin client API) overrides it per-application — an empty client override inherits this value. |
 | `JWT_AUDIENCE_ENFORCE` | `false` | When `true`, token validation rejects tokens whose `aud` does not intersect with the validator's configured `JWT_AUDIENCE`. Only takes effect when `JWT_AUDIENCE` is also set. See "Per-Client Audience" below before enabling. |
 
-### Per-Client Audience (`aud`)
+### Refresh-token rotation: grace and reuse
 
+Refresh tokens rotate on every use: a successful `POST /auth/token` (grant
+`refresh_token`) consumes the presented token and returns a new one, so
+submitting the same token twice can succeed only once. Revocation and replay
+are layered on top:
+
+- **In-window retry.** Presenting a token that was rotated less than
+  `REFRESH_REUSE_LEEWAY` ago (default `5s`) is treated as a weak-network
+  client retry: that one request gets `401`, but the just-issued token and
+  every other session of the user keep working. No revocation event is emitted.
+- **Post-window replay.** Presenting a rotated token again after the leeway
+  is treated as a copied token: **every refresh token of that user** is
+  invalidated and a `token_revoke` audit event with
+  `reason=refresh_token_reuse` is persisted. A token whose session was already
+  ended by an explicit revoke (logout-all, single-token revoke, password/email
+  change) is classified as revoked, not as a copy, and does not trigger this.
+- **Concurrency.** Any number of simultaneous requests with the same token
+  yield exactly one new token chain; every other request fails and no orphan
+  refresh-token record is created.
+- **Revoke-all.** `POST /auth/logout/all`, `DELETE /auth/sessions`, password
+  reset/change, and email change/revert invalidate every refresh token issued
+  before the call. Tokens issued after it remain valid. A failed revocation
+  write is returned to the caller (HTTP 5xx), never silently ignored.
+- **Single-token revoke.** `POST /auth/revoke` and logout with a refresh token
+  invalidate that token **and every token rotated from it** (its family), leaving
+  the user's other sessions intact.
+
+See [`scripts/refresh-lifecycle-demo.sh`](./scripts/refresh-lifecycle-demo.sh) for a
+reproducible local walkthrough of these cases over HTTP.
+
+### Per-Client Audience (`aud`)
 Every OAuth2/OIDC client has an `audience` field (`internal/domain/client.go`
 `Client.Audience`, set via the admin client API). It controls the `aud` claim
 on access tokens issued to that client:

@@ -785,9 +785,13 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, token, newPassword s
 		return fmt.Errorf("update password: %w", err)
 	}
 
-	// Revoke all sessions for this user.
+	// Revoke all sessions for this user. A failure here means previously issued
+	// refresh tokens may still be usable: return it so the caller perceives
+	// the failure instead of assuming the reset ended every session. The reset
+	// token is already consumed, so a retry needs a fresh reset link.
 	if err := s.tokens.RevokeAllForUser(ctx, tenantID, user.ID); err != nil {
 		s.logger.Error("failed to revoke sessions after password reset", zap.String("user_id", user.ID), zap.Error(err))
+		return fmt.Errorf("password reset confirmed but session revocation failed: %w", err)
 	}
 
 	s.logger.Info("password reset confirmed", zap.String("email", email))
@@ -910,11 +914,14 @@ func (s *Service) ChangePassword(ctx context.Context, userID, oldPassword, newPa
 	}
 
 	// A new password ends every existing session: refresh tokens issued
-	// under the old password stop working. Best-effort — the password is
-	// already changed.
+	// under the old password stop working. The password is already changed,
+	// but a failed revocation must not be reported as success — otherwise
+	// stolen sessions survive silently. The caller sees the error and can
+	// retry the revocation (logout-all) without changing the password again.
 	if err := s.tokens.RevokeAllForUser(ctx, tenantID, userID); err != nil {
 		s.logger.Error("failed to revoke sessions after password change",
 			zap.String("user_id", userID), zap.Error(err))
+		return fmt.Errorf("password changed but session revocation failed: %w", err)
 	}
 
 	s.audit.LogEvent(ctx, audit.Event{
@@ -1195,6 +1202,7 @@ func (s *Service) ConfirmEmailChange(ctx context.Context, token string) error {
 
 	if err := s.tokens.RevokeAllForUser(ctx, tenantID, user.ID); err != nil {
 		s.logger.Error("failed to revoke sessions after email change", zap.String("user_id", user.ID), zap.Error(err))
+		return fmt.Errorf("email changed but session revocation failed: %w", err)
 	}
 
 	s.audit.LogEvent(ctx, audit.Event{
@@ -1231,6 +1239,7 @@ func (s *Service) RevertEmailChange(ctx context.Context, token string) error {
 
 	if err := s.tokens.RevokeAllForUser(ctx, tenantID, user.ID); err != nil {
 		s.logger.Error("failed to revoke sessions after email revert", zap.String("user_id", user.ID), zap.Error(err))
+		return fmt.Errorf("email reverted but session revocation failed: %w", err)
 	}
 
 	s.audit.LogEvent(ctx, audit.Event{

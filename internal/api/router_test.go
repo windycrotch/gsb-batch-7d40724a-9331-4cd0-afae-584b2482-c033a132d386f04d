@@ -616,6 +616,27 @@ func TestToken_RefreshServiceError(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
+// TestToken_RefreshInternalErrorIs500 pins the distinction the token service
+// now makes between a token verdict (401) and a lifecycle-store failure (500):
+// a rotated-and-consumed token is a 401, but a failure to write the rotation
+// tombstone / revocation marker must be a 500 so the client retries instead of
+// discarding a possibly-valid token.
+func TestToken_RefreshInternalErrorIs500(t *testing.T) {
+	tokenSvc := &mockTokenService{
+		refreshFn: func(_ context.Context, _ string) (*api.AuthResult, error) {
+			return nil, fmt.Errorf("refresh: %w", api.ErrInternalError)
+		},
+	}
+	router := newTestRouter(&mockAuthService{}, tokenSvc)
+
+	w := doRequest(router, http.MethodPost, "/auth/token", map[string]string{
+		"grant_type":    "refresh_token",
+		"refresh_token": "qf_rt_live",
+	})
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+}
+
 // --- Revoke tests ---
 
 func TestRevoke_Success(t *testing.T) {

@@ -339,6 +339,33 @@ func TestLoad_InvalidDaysDuration(t *testing.T) {
 	assert.Contains(t, err.Error(), "REFRESH_TOKEN_TTL")
 }
 
+func TestLoad_RefreshReuseLeeway(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		setEnv(t, requiredEnv())
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, 5*time.Second, cfg.JWT.RefreshReuseLeeway)
+	})
+
+	t.Run("custom", func(t *testing.T) {
+		env := requiredEnv()
+		env["REFRESH_REUSE_LEEWAY"] = "250ms"
+		setEnv(t, env)
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, 250*time.Millisecond, cfg.JWT.RefreshReuseLeeway)
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		env := requiredEnv()
+		env["REFRESH_REUSE_LEEWAY"] = "soon"
+		setEnv(t, env)
+		_, err := Load()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "REFRESH_REUSE_LEEWAY")
+	})
+}
+
 func TestParseDuration(t *testing.T) {
 	tests := []struct {
 		input    string

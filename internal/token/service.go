@@ -14,7 +14,6 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -89,6 +88,11 @@ type Service struct {
 	clients       ClientLookup
 	refreshTokens RefreshTokenStore
 	kid           string
+
+	// reuseLeeway is how long after rotation a re-presented refresh token is
+	// treated as a client retry rather than a copy. Derived from
+	// cfg.RefreshReuseLeeway, falling back to refreshReuseLeeway when unset.
+	reuseLeeway time.Duration
 }
 
 // NewService creates a new token Service, loading the private key from the
@@ -121,6 +125,7 @@ func NewService(cfg config.JWTConfig, oidcCfg config.OIDCConfig, redisClient *re
 		publicKey:     pub,
 		signingMethod: method,
 		kid:           kid,
+		reuseLeeway:   effectiveReuseLeeway(cfg),
 	}, nil
 }
 
@@ -148,7 +153,17 @@ func NewServiceFromKey(cfg config.JWTConfig, oidcCfg config.OIDCConfig, privateK
 		publicKey:     pub,
 		signingMethod: method,
 		kid:           kid,
+		reuseLeeway:   effectiveReuseLeeway(cfg),
 	}, nil
+}
+
+// effectiveReuseLeeway resolves the configured retry leeway, defaulting to
+// refreshReuseLeeway when the config leaves it unset or negative.
+func effectiveReuseLeeway(cfg config.JWTConfig) time.Duration {
+	if cfg.RefreshReuseLeeway > 0 {
+		return cfg.RefreshReuseLeeway
+	}
+	return refreshReuseLeeway
 }
 
 // SetUserLookup injects the user repository used to enrich refresh-minted
@@ -268,7 +283,13 @@ func (s *Service) RefreshWithDPoP(ctx context.Context, rawRefreshToken, jktThumb
 func (s *Service) refreshInternal(ctx context.Context, rawRefreshToken, jktThumbprint string) (*api.AuthResult, error) {
 	keyEncoded, record, err := s.lookupRefreshToken(ctx, rawRefreshToken)
 	if err != nil {
-		return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
+		if refreshDenied(err) {
+			return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
+		}
+		// A lifecycle-store failure (Redis down, malformed generation) is not
+		// a token verdict: report it as an internal error so the client retries
+		// instead of discarding a possibly-valid refresh token.
+		return nil, fmt.Errorf("refresh: %w", api.ErrInternalError)
 	}
 	subject, clientID := record.Subject, record.ClientID
 
@@ -289,70 +310,43 @@ func (s *Service) refreshInternal(ctx context.Context, rawRefreshToken, jktThumb
 
 	// The user must still exist and be active: a locked or deleted account
 	// gets no new tokens. Refresh tokens carry no roles/scopes of their own,
-	// so the same lookup supplies the user's current roles, mirroring what
-	// the login path does (GH-432). A lookup failure fails the refresh
-	// without consuming the token, so the client can retry.
-	var roles []string
-	if s.users != nil {
-		user, lookupErr := s.users.FindByID(ctx, tenantID, subject)
-		if lookupErr != nil && !errors.Is(lookupErr, storage.ErrNotFound) {
-			s.logger.Error("failed to look up user for refresh",
-				zap.String("subject", subject), zap.Error(lookupErr))
-			return nil, fmt.Errorf("refresh: user lookup: %w", api.ErrInternalError)
-		}
-		if lookupErr != nil || !user.IsActive() {
-			s.deleteRefreshKey(ctx, keyEncoded)
-			return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
-		}
-		roles = user.Roles
+	// so the same lookup supplies the user's current roles (GH-432). A lookup
+	// failure fails the refresh without consuming the token so the client
+	// can retry; an inactive or missing user drops the record and is rejected.
+	roles, err := s.refreshRoles(ctx, tenantID, subject, keyEncoded)
+	if err != nil {
+		return nil, err
 	}
 
-	// Rotate: consume the old record atomically. A concurrent refresh with
-	// the same token loses here and gets no tokens.
-	if err := s.consumeRefreshToken(ctx, keyEncoded, subject); err != nil {
-		if errors.Is(err, errRefreshReused) {
-			return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
-		}
+	// Rotate: consume the old record atomically and leave a tombstone. A
+	// concurrent refresh with the same token loses here and gets no tokens;
+	// so does a token invalidated by a revoke-all or family revoke racing the
+	// refresh. The script is the only place the record is deleted, so a
+	// request can never consume without a tombstone (which would turn a
+	// legitimate retry into a mass revocation) or rotate a revoked token.
+	switch res, err := s.consumeRefreshToken(ctx, keyEncoded, subject, record.FamilyID); {
+	case err != nil:
 		return nil, fmt.Errorf("refresh: %w", api.ErrInternalError)
+	case res == refreshConsumeRevoked:
+		return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
+	case res == refreshConsumeAbsent:
+		// Lost a race with another request that consumed it first; classify
+		// the replay the same way a second presentation would be.
+		return nil, s.refreshReplayError(ctx, keyEncoded)
 	}
 
 	// Mark the old signature's Postgres row revoked so introspection reflects
 	// the rotation immediately rather than waiting out the row's original
 	// TTL (GH-486). Best-effort: Postgres bookkeeping must not fail the
 	// refresh — Redis (above) is the authoritative revocation signal.
-	if s.refreshTokens != nil {
-		if oldSig, ok := domain.RefreshTokenSignature(rawRefreshToken); ok {
-			if revokeErr := s.refreshTokens.Revoke(ctx, tenantID, oldSig); revokeErr != nil {
-				s.logger.Warn("failed to revoke old refresh token signature in db",
-					zap.String("subject", subject), zap.Error(revokeErr))
-			}
-		}
-	}
+	s.syncRevokedSignature(ctx, tenantID, subject, rawRefreshToken)
 
-	// Re-resolve the originating client's current Audience (GH-512): a
-	// refresh token minted via IssueTokenPairForClient carries its client_id
-	// (see issueRefreshToken), so a refreshed access token can inherit that
-	// client's Audience instead of silently falling back to the global
-	// JWT_AUDIENCE like tokens minted with no client context. Re-fetching
-	// rather than freezing the audience at login time also picks up admin
-	// changes to the client's Audience made since the original login.
-	// clientID is empty for refresh tokens minted with no client context
-	// (password/MFA login — see IssueTokenPair callers in auth/mfa), and a
-	// lookup failure is non-fatal (best-effort, same rationale as roles
-	// enrichment above): both fall back to the global audience, matching
-	// issuance's existing empty-audience->global rule.
-	var audience []string
-	if clientID != "" && s.clients != nil {
-		if cid, parseErr := uuid.Parse(clientID); parseErr != nil {
-			s.logger.Warn("refresh token has malformed client id, falling back to global audience",
-				zap.String("client_id", clientID), zap.Error(parseErr))
-		} else if client, lookupErr := s.clients.FindByID(ctx, tenantID, cid); lookupErr != nil {
-			s.logger.Warn("failed to look up client for refresh audience preservation",
-				zap.String("client_id", clientID), zap.Error(lookupErr))
-		} else {
-			audience = client.Audience
-		}
-	}
+	// Re-resolve the originating client's current Audience (GH-512) so a
+	// refreshed access token inherits that client's Audience rather than
+	// falling back to the global JWT_AUDIENCE. Re-fetching also picks up admin
+	// changes made since login. A malformed/absent clientID or a lookup
+	// failure is non-fatal: fall back to the global audience.
+	audience := s.refreshAudience(ctx, tenantID, clientID)
 
 	result, err := s.issueTokenPair(ctx, subject, roles, nil, domain.ClientTypeUser, jktThumbprint, clientID, record.FamilyID, audience)
 	if err != nil {
@@ -361,14 +355,7 @@ func (s *Service) refreshInternal(ctx context.Context, rawRefreshToken, jktThumb
 
 	// Insert the new signature's Postgres row (best-effort, same rationale
 	// as above — mirrors the login-time store in auth.Service.Login).
-	if s.refreshTokens != nil {
-		if newSig, ok := domain.RefreshTokenSignature(result.RefreshToken); ok {
-			if storeErr := s.refreshTokens.Store(ctx, tenantID, newSig, subject, time.Now().Add(s.cfg.RefreshTokenTTL)); storeErr != nil {
-				s.logger.Warn("failed to store new refresh token signature in db",
-					zap.String("subject", subject), zap.Error(storeErr))
-			}
-		}
-	}
+	s.storeNewSignature(ctx, tenantID, subject, result.RefreshToken)
 
 	s.audit.LogEvent(ctx, audit.Event{
 		Type:     audit.EventTokenRefresh,
@@ -377,6 +364,99 @@ func (s *Service) refreshInternal(ctx context.Context, rawRefreshToken, jktThumb
 	})
 
 	return result, nil
+}
+
+// refreshReplayError classifies a request that lost the consume race (the
+// record was already gone by the time its script ran): a benign concurrent/retry
+// replay fails as unauthorized; a post-leeway replay additionally revokes the
+// subject's tokens inside checkRefreshReuse. Store failures are reported as
+// internal errors so the caller can retry.
+func (s *Service) refreshReplayError(ctx context.Context, keyEncoded string) error {
+	err := s.checkRefreshReuse(ctx, keyEncoded)
+	if refreshDenied(err) {
+		return fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
+	}
+	if err != nil {
+		return fmt.Errorf("refresh: %w", api.ErrInternalError)
+	}
+	return fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
+}
+
+// refreshRoles resolves the current roles of the refresh token's subject after
+// confirming the user still exists and is active. A missing or inactive user
+// drops the record and yields ErrUnauthorized; a lookup failure yields
+// ErrInternalError without consuming the token (the client can retry).
+func (s *Service) refreshRoles(ctx context.Context, tenantID uuid.UUID, subject, keyEncoded string) ([]string, error) {
+	if s.users == nil {
+		return nil, nil
+	}
+	user, err := s.users.FindByID(ctx, tenantID, subject)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		s.logger.Error("failed to look up user for refresh",
+			zap.String("subject", subject), zap.Error(err))
+		return nil, fmt.Errorf("refresh: user lookup: %w", api.ErrInternalError)
+	}
+	if err != nil || !user.IsActive() {
+		s.deleteRefreshKey(ctx, keyEncoded)
+		return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
+	}
+	return user.Roles, nil
+}
+
+// refreshAudience re-resolves the audience of the client a refresh token was
+// minted for (GH-512). An empty clientID (no client context), a malformed id,
+// or a lookup failure all fall back to the empty audience, which issuance maps
+// to the global JWT_AUDIENCE.
+func (s *Service) refreshAudience(ctx context.Context, tenantID uuid.UUID, clientID string) []string {
+	if clientID == "" || s.clients == nil {
+		return nil
+	}
+	cid, err := uuid.Parse(clientID)
+	if err != nil {
+		s.logger.Warn("refresh token has malformed client id, falling back to global audience",
+			zap.String("client_id", clientID), zap.Error(err))
+		return nil
+	}
+	client, err := s.clients.FindByID(ctx, tenantID, cid)
+	if err != nil {
+		s.logger.Warn("failed to look up client for refresh audience preservation",
+			zap.String("client_id", clientID), zap.Error(err))
+		return nil
+	}
+	return client.Audience
+}
+
+// syncRevokedSignature marks the rotated-away token's Postgres row revoked so
+// introspection reflects the rotation immediately (GH-486). Best-effort: Postgres
+// must not fail a refresh that Redis already authorized.
+func (s *Service) syncRevokedSignature(ctx context.Context, tenantID uuid.UUID, subject, rawRefreshToken string) {
+	if s.refreshTokens == nil {
+		return
+	}
+	oldSig, ok := domain.RefreshTokenSignature(rawRefreshToken)
+	if !ok {
+		return
+	}
+	if err := s.refreshTokens.Revoke(ctx, tenantID, oldSig); err != nil {
+		s.logger.Warn("failed to revoke old refresh token signature in db",
+			zap.String("subject", subject), zap.Error(err))
+	}
+}
+
+// storeNewSignature persists the newly rotated token's signature in Postgres so
+// introspection tracks it (GH-486). Best-effort, like syncRevokedSignature.
+func (s *Service) storeNewSignature(ctx context.Context, tenantID uuid.UUID, subject, newRefreshToken string) {
+	if s.refreshTokens == nil {
+		return
+	}
+	newSig, ok := domain.RefreshTokenSignature(newRefreshToken)
+	if !ok {
+		return
+	}
+	if err := s.refreshTokens.Store(ctx, tenantID, newSig, subject, time.Now().Add(s.cfg.RefreshTokenTTL)); err != nil {
+		s.logger.Warn("failed to store new refresh token signature in db",
+			zap.String("subject", subject), zap.Error(err))
+	}
 }
 
 // ClientCredentials issues an access token for service-to-service authentication.
@@ -712,10 +792,12 @@ func claimsToDomain(c *customClaims) (*domain.TokenClaims, error) {
 type refreshTokenData struct {
 	Subject  string `json:"sub"`
 	ClientID string `json:"cid,omitempty"`
-	// IssuedAt is the issue time in unix nanoseconds, compared against the
-	// subject's revocation epoch (see refresh_lifecycle.go). Zero for
-	// records written before it existed.
+	// IssuedAt is the issue time in unix nanoseconds (informational).
 	IssuedAt int64 `json:"iat,omitempty"`
+	// Gen is the subject's revocation generation at issue time, compared
+	// against the current generation on refresh/consumption (see
+	// refresh_lifecycle.go). Zero for records written before it existed.
+	Gen int64 `json:"g,omitempty"`
 	// JKT is the DPoP key thumbprint the token was issued with (GH-539).
 	// Empty for unbound tokens and for records written before it existed.
 	JKT string `json:"jkt,omitempty"`
@@ -751,14 +833,21 @@ func (s *Service) issueRefreshToken(ctx context.Context, subject, clientID, jktT
 
 	refreshToken = refreshTokenPrefix + keyEncoded + "." + sigEncoded
 
-	// Store the signature in Redis keyed by encoded key, value is the JSON
-	// encoding of refreshTokenData (subject + originating client, if any).
-	encoded, err := json.Marshal(refreshTokenData{Subject: subject, ClientID: clientID, IssuedAt: time.Now().UnixNano(), JKT: jktThumbprint, FamilyID: familyID})
+	// Store the record stamped with the subject's current revocation
+	// generation. Issuance is a single Lua script so a revoke-all cannot
+	// interleave between reading the generation and writing the record: a
+	// token minted after a revoke-all is always valid, a token minted before
+	// it always invalid.
+	encoded, err := encodeIssuedRecord(refreshTokenData{Subject: subject, ClientID: clientID, IssuedAt: time.Now().UnixNano(), JKT: jktThumbprint, FamilyID: familyID})
 	if err != nil {
-		return "", "", fmt.Errorf("encode refresh token data: %w", err)
+		return "", "", err
+	}
+	ttlMs := s.cfg.RefreshTokenTTL.Milliseconds()
+	if ttlMs <= 0 {
+		return "", "", fmt.Errorf("store refresh token: invalid refresh TTL %s", s.cfg.RefreshTokenTTL)
 	}
 	redisKey := refreshKeyPrefix + keyEncoded
-	if err := s.redis.Set(ctx, redisKey, encoded, s.cfg.RefreshTokenTTL).Err(); err != nil {
+	if err := issueRefreshRecordScript.Run(ctx, s.redis, []string{redisKey, refreshGenerationKeyPrefix + subject}, encoded, ttlMs).Err(); err != nil {
 		return "", "", fmt.Errorf("store refresh token: %w", err)
 	}
 
