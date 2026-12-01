@@ -52,7 +52,7 @@ func (mys *MySQLBinlogSource) prepareCanal() error {
 
 	new_canal, err := canal.NewCanal(conf)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	mys.canal = new_canal
@@ -80,14 +80,17 @@ func (mys *MySQLBinlogSource) Init(lastState string) error {
 func (mys *MySQLBinlogSource) Run(ctx context.Context) error {
 	masterGTID, err := mys.canal.GetMasterGTIDSet()
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("[%s] unable to read master GTID: %w", mys.config.Name, err)
 	}
 
 	log.Debugf("master GTID=%s", masterGTID)
 
 	if mys.fromGtid != nil {
 		lastGTID := *mys.fromGtid
-		gtidStart := mys.getGTIDRange(masterGTID.String(), lastGTID.String())
+		gtidStart, err := mys.getGTIDRange(masterGTID.String(), lastGTID.String())
+		if err != nil {
+			return err
+		}
 		startSet, err := mysql.ParseGTIDSet("mysql", gtidStart)
 		if err != nil {
 			log.Errorf("[%s] failed to parse calculated start state: %v", mys.config.Name, err)
@@ -106,15 +109,16 @@ func (mys *MySQLBinlogSource) Run(ctx context.Context) error {
 	return nil
 }
 
-func (mys *MySQLBinlogSource) Close() {
+func (mys *MySQLBinlogSource) Close() error {
 	mys.canal.Close()
+	return nil
 }
 
 func (mys *MySQLBinlogSource) Query(query string) (*mysql.Result, error) {
 	return mys.canal.Execute(query)
 }
 
-func (mys *MySQLBinlogSource) getGTIDRange(masterGTID, lastGTID string) string {
+func (mys *MySQLBinlogSource) getGTIDRange(masterGTID, lastGTID string) (string, error) {
 	// master=fa632d10-864b-11ed-843e-0242c0a86002:1-28
 	// lastgtid=fa632d10-864b-11ed-843e-0242c0a86002:18
 	log.Debugf("masterGTID=%s lastGTID=%s", masterGTID, lastGTID)
@@ -125,24 +129,24 @@ func (mys *MySQLBinlogSource) getGTIDRange(masterGTID, lastGTID string) string {
 	if master[0] == last[0] {
 		if master[2] >= last[1] {
 			//master is ahead, safe to use the last
-			return fmt.Sprintf("%s:%s-%s", master[0], master[1], last[1])
-		} else {
-			// master is behind, this probably needs manual interventaion or
-			// some kind of pre-defined recovery strategy.
-			// for now, lets panic.
-			log.Error(
-				"[%s] last GTID is ahead of current master GTID\nMaster GTID=%s, Prensio GTID=%s",
-				mys.config.Name, masterGTID, lastGTID,
-			)
-			log.Errorf("Tip: Consider manually adjusting the pipeline state. Side effects: duplicate events!")
-			panic("")
+			return fmt.Sprintf("%s:%s-%s", master[0], master[1], last[1]), nil
 		}
 
-	} else {
+		// master is behind, this probably needs manual intervention or
+		// some kind of pre-defined recovery strategy. Surface it as an
+		// error instead of crashing the process.
 		log.Errorf(
-			"[%s] GTID mismatch. master=%s, prensio=%s",
-			mys.config.Name, masterGTID, lastGTID)
-		return lastGTID
+			"[%s] last GTID is ahead of current master GTID\nMaster GTID=%s, Prensio GTID=%s",
+			mys.config.Name, masterGTID, lastGTID,
+		)
+		log.Errorf("Tip: Consider manually adjusting the pipeline state. Side effects: duplicate events!")
+		return "", fmt.Errorf("[%s] last GTID %s is ahead of master GTID %s", mys.config.Name, lastGTID, masterGTID)
+
 	}
+
+	log.Errorf(
+		"[%s] GTID mismatch. master=%s, prensio=%s",
+		mys.config.Name, masterGTID, lastGTID)
+	return lastGTID, nil
 
 }

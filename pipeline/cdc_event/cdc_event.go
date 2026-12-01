@@ -152,6 +152,15 @@ func (e *CDCEvent) ToJson() (string, error) {
 }
 
 func (e *CDCEvent) String() string {
+	if e.raw == nil {
+		// Minimal representation for events built without a raw canal event
+		// (e.g. unit-test doubles).
+		return fmt.Sprintf(
+			"CDC Event:\n\tGTID=%s\n\tschema.table=%s.%s, action=%s",
+			e.GetGTID(), e.Schema, e.Table, e.Action,
+		)
+	}
+
 	cols := []string{}
 	for _, c := range e.raw.Table.Columns {
 		cols = append(cols, fmt.Sprintf("%s (%s)", c.Name, c.RawType))
@@ -166,6 +175,32 @@ func (e *CDCEvent) String() string {
 }
 
 func (e *CDCEvent) GetGTID() string {
+	if e.gtid == nil {
+		return ""
+	}
 	gtid := *e.gtid
 	return gtid.String()
+}
+
+// NewCDCEventFromGTID builds a minimal CDCEvent carrying only the fields the
+// pipeline processing loop needs (GTID, action, kafka routing, timing). It is
+// intended for unit tests, which cannot construct the unexported gtid/raw
+// fields directly.
+func NewCDCEventFromGTID(gtidSet mysql.GTIDSet, schema, table, action string) CDCEvent {
+	gtid := gtidSet
+	return CDCEvent{
+		gtid:   &gtid,
+		raw:    nil,
+		Schema: schema,
+		Table:  table,
+		Action: action,
+		Meta: CDCEventMeta{
+			Timestamp: time.Now().UnixMicro(),
+			Pipeline:  "test-pipeline",
+		},
+		Kafka: KafkaMeta{
+			Topic: fmt.Sprintf("%s.%s", schema, table),
+			Key:   fmt.Sprintf("%s.%s", schema, table),
+		},
+	}
 }

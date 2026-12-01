@@ -12,5 +12,11 @@ devenv:
 rundev:
 	go run ./cmd/prensio/main.go run -c sample_configs/prensio_dev_default.toml
 
+# Pure-Go unit tests. No Docker or external services required.
 test:
-	~/go/bin/ginkgo --fail-fast -vv run pipeline
+	go test -race -count=1 ./...
+
+# End-to-end suite. Requires Docker (testcontainers brings up MySQL and a
+# Kafka cluster); the suite files are gated behind the `integration` tag.
+test-integration:
+	~/go/bin/ginkgo --fail-fast -vv -tags=integration run pipeline

@@ -1,3 +1,5 @@
+//go:build integration
+
 package pipeline_test
 
 import (
@@ -32,8 +34,10 @@ var _ = Describe("Pipeline Simple", Ordered, func() {
 		cfg.Mysql.Addr = testCtx.GetDBAddr()
 		cfg.KafkaSink.Addr = strings.Join(testCtx.GetAllKafkaBrokers(), ",")
 
-		p = pipeline.NewCDCPipeline("simple-test", &cfg)
-		p.Init()
+		var err error
+		p, err = pipeline.NewCDCPipeline("simple-test", &cfg)
+		Expect(err).Should(BeNil())
+		Expect(p.Init()).Should(BeNil())
 		ctx := context.Background()
 		go func() {
 			p.Run(ctx)
@@ -151,8 +155,10 @@ var _ = Describe("Pipeline Simple Transformation", Ordered, func() {
 		cfg.Mysql.Addr = testCtx.GetDBAddr()
 		cfg.KafkaSink.Addr = strings.Join(testCtx.GetAllKafkaBrokers(), ",")
 
-		p = pipeline.NewCDCPipeline("simple-test-transform", &cfg)
-		p.Init()
+		var err error
+		p, err = pipeline.NewCDCPipeline("simple-test-transform", &cfg)
+		Expect(err).Should(BeNil())
+		Expect(p.Init()).Should(BeNil())
 		ctx := context.Background()
 		go func() {
 			p.Run(ctx)

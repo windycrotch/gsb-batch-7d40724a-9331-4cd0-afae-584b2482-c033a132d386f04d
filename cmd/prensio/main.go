@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/siddontang/go-log/log"
 	"github.com/urfave/cli/v2"
@@ -30,7 +32,7 @@ func main() {
 					},
 				},
 				Action: func(cCtx *cli.Context) error {
-					fmt.Println("conf:", cCtx.String("conf}"))
+					fmt.Println("conf:", cCtx.String("conf"))
 					run(cCtx.String("conf"))
 					return cli.Exit("", 0)
 				},
@@ -46,30 +48,21 @@ func run(cfgPath string) {
 
 	pm, err := pipeline.NewPipelineManager(cfgPath)
 	if err != nil {
-		panic(err)
+		log.Fatalf("unable to load pipeline configuration: %v", err)
 	}
 
+	// Graceful shutdown: on SIGINT/SIGTERM every pipeline is closed
+	// deterministically (in-flight events settle, then Kafka and the state
+	// connection are closed).
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		log.Infof("received signal %v, shutting pipelines down", sig)
+		pm.Shutdown()
+	}()
+
 	pm.Start()
-
-	/*
-
-		//filepath.WalkDir(root string, fn WalkFunc)
-		conf, err := config.NewCDCConfig(cfgPath)
-		if err != nil {
-			panic(err)
-		}
-
-			myPipeline := pipeline.NewCDCPipeline("first-pipeline", &conf)
-			log.Infof("[%s] created.", "first-pipeline")
-
-			err = myPipeline.Init()
-			if err != nil {
-				panic(err)
-			}
-
-			ctx := context.Background()
-			myPipeline.Run(ctx)
-	*/
 }
 
 func initLogger() {

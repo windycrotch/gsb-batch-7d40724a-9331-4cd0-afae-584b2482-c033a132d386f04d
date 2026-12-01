@@ -1,3 +1,7 @@
+//go:build integration
+
+// Integration-only helpers (testcontainers/Docker based). Excluded from the
+// default build so the pure-Go unit tests run without a Docker toolchain.
 package test_helpers
 
 import (

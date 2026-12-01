@@ -147,11 +147,41 @@ make rundev
 ```
 which will use the config file at path `sample_configs/prensio_dev_default.toml` by default.
 
-To run tests, run this command:
+To run the tests:
+
 ```console
+# Pure-Go unit tests. No Docker or external services required.
 make test
+
+# End-to-end suite. Requires Docker (testcontainers brings up MySQL and a
+# Kafka cluster) and the "ginkgo" tool. The suite is gated behind the
+# `integration` build tag.
+make test-integration
 ```
-this will spin up a test env similar to dev env but coming from `docker-compose-testenv.yaml`. Container ports are allocated dynamically and you need to have **"ginkgo"** testing tool installed.
+
+### Delivery and shutdown guarantees
+
+Each pipeline processes events strictly one at a time and converges a single
+event under observable rules instead of crashing or silently skipping data:
+
+- An event is written to Kafka first; the GTID is persisted to the state topic
+  only **after** a successful write.
+- Kafka writes and state writes are retried a bounded number of times. When
+  retries are exhausted the event is left unprocessed: its GTID is not
+  advanced and no later event can overtake it. The pipeline stops cleanly
+  (no `panic`) and remains closeable; the failure is reported via the error
+  returned by `Run` and through `Err()`.
+- A failed state save never updates the in-memory GTID, so a restart resumes
+  from the last **successfully persisted** position (at-least-once delivery).
+- Events a transform script returns `ACTION_DROP` for are not written to
+  Kafka, but their GTID is still advanced and persisted so they are not
+  reprocessed after a restart.
+- On shutdown, an event already in flight is either completed (write **and**
+  state save) or abandoned without advancing state. After `Close` returns no
+  event is written to Kafka and nothing is written to the closed state
+  connection; `Close` always returns (bounded by a shutdown grace period).
+- Pipelines are isolated: one pipeline failing or closing never affects the
+  delivery or state progression of the others.
 
 You can then manipulate the tables and use any kafka client to monitor the results. Using kafkacat as an example:
 ```console

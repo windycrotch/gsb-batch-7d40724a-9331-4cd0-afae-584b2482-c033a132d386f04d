@@ -1,3 +1,11 @@
+//go:build integration
+
+// This suite requires Docker (testcontainers + a MySQL/Kafka compose stack)
+// and is excluded from the default `go test ./...` run. Run it with:
+//
+//	go test -tags=integration ./pipeline
+//
+// The pure-Go, locally runnable tests live in the *_internal_test.go files.
 package pipeline_test
 
 import (

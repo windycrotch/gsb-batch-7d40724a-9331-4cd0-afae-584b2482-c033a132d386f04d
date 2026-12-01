@@ -21,7 +21,7 @@ func NewPipelineManager(confPath string) (*PipelineManager, error) {
 	log.Infof("loading cfg files from '%s'", confPath)
 	cdcConfs, err := config.NewCDCConfigList(confPath)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	ctx := context.Background()
@@ -37,12 +37,15 @@ func NewPipelineManager(confPath string) (*PipelineManager, error) {
 	return &pm, nil
 }
 
+// Start launches every configured pipeline. Each pipeline runs in its own
+// goroutine with its own WaitGroup bookkeeping, so one pipeline failing or
+// closing never affects the delivery or state progression of the others.
 func (pm *PipelineManager) Start() {
-	var err error
 	for _, conf := range pm.cdcConfs {
-		err = pm.startNewPipeline(conf)
-		if err != nil {
-			panic(err)
+		if err := pm.startNewPipeline(conf); err != nil {
+			// A configuration/startup error for one pipeline must not take
+			// down the already-running pipelines.
+			log.Errorf("failed to start pipeline %q: %v", conf.Mysql.Name, err)
 		}
 	}
 
@@ -51,26 +54,50 @@ func (pm *PipelineManager) Start() {
 	pm.wg.Wait()
 }
 
-func (pm *PipelineManager) startNewPipeline(conf config.CDCConfig) error {
+// Shutdown closes every pipeline. A failure closing one pipeline is reported
+// but does not prevent the remaining pipelines from being closed.
+func (pm *PipelineManager) Shutdown() {
+	for _, p := range pm.pipelines {
+		if err := p.Close(); err != nil {
+			log.Errorf("error while closing pipeline: %v", err)
+		}
+	}
+}
 
-	newPipeline := NewCDCPipeline(conf.Mysql.Name, &conf, pm.wg)
-	//log.Infof("[%s] pipeline created.", conf.Mysql.Name)
+func (pm *PipelineManager) startNewPipeline(conf config.CDCConfig) error {
+	newPipeline, err := NewCDCPipeline(conf.Mysql.Name, &conf)
+	if err != nil {
+		return err
+	}
+
 	log.Infof(
 		"creating new pipeline for source=%s, sink=%s",
 		conf.Mysql.Name,
 		conf.KafkaSink.Name)
 
-	err := newPipeline.Init()
-	if err != nil {
+	if err := newPipeline.Init(); err != nil {
+		_ = newPipeline.Close()
 		return err
 	}
 
-	pm.wg.Add(1)
-	go func() {
-		defer pm.wg.Done()
-		newPipeline.Run(pm.ctx)
-	}()
+	pm.pipelines = append(pm.pipelines, newPipeline)
 
-	pm.pipelines = append(pm.pipelines, &newPipeline)
+	pm.wg.Add(1)
+	go func(p *CDCPipeline) {
+		defer pm.wg.Done()
+		// Contain any unexpected panic inside this pipeline so it can never
+		// crash the process or the sibling pipelines.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Errorf("pipeline %q panicked and was stopped: %v", p.name, r)
+				_ = p.Close()
+			}
+		}()
+
+		if err := p.Run(pm.ctx); err != nil {
+			log.Errorf("pipeline %q stopped with error: %v", p.name, err)
+		}
+	}(newPipeline)
+
 	return nil
 }

@@ -44,12 +44,17 @@ func NewTransform(conf *config.CDCConfig) (*Transform, error) {
 			return nil, err
 		}
 
+		rt, err := getTransformRuntime(rconf.Name, rconf.TransformFunc)
+		if err != nil {
+			return nil, err
+		}
+
 		tRule := rule{
 			rconf.Name,
 			ms,
 			mt,
 			rconf.TransformFunc,
-			getTransformRuntime(rconf.Name, rconf.TransformFunc),
+			rt,
 		}
 
 		rules = append(rules, tRule)
@@ -58,11 +63,11 @@ func NewTransform(conf *config.CDCConfig) (*Transform, error) {
 	return &Transform{&rules}, nil
 }
 
-func getTransformRuntime(ruleName string, transformFunc string) *goja.Runtime {
+func getTransformRuntime(ruleName string, transformFunc string) (*goja.Runtime, error) {
 	log.Infof("creating transformer runtime for: %s, %v", ruleName, transformFunc)
 	if len(strings.TrimSpace(transformFunc)) == 0 {
 		log.Info("no transform func is provided, skipping ...")
-		return nil
+		return nil, nil
 	}
 
 	vm := goja.New()
@@ -72,22 +77,22 @@ func getTransformRuntime(ruleName string, transformFunc string) *goja.Runtime {
 	vm.Set("ACTION_CONT", ACTION_CONT)
 	registerTransformers(vm)
 
-	goja.MustCompile("", transformFunc, false)
-
-	_, err := vm.RunString(transformFunc)
-	if err != nil {
-		log.Error(err)
-		panic(err)
+	if _, err := goja.Compile("", transformFunc, false); err != nil {
+		return nil, err
 	}
 
-	_, ok := goja.AssertFunction(vm.Get("transform"))
-	if !ok {
+	if _, err := vm.RunString(transformFunc); err != nil {
+		log.Error(err)
+		return nil, err
+	}
+
+	if _, ok := goja.AssertFunction(vm.Get("transform")); !ok {
 		log.Errorf("no 'transform' function found in the script")
 		log.Error(transformFunc)
-		panic(ok)
+		return nil, fmt.Errorf("rule %q does not define a 'transform' function", ruleName)
 	}
 
-	return vm
+	return vm, nil
 }
 
 func (t *Transform) Apply(e *cdc_event.CDCEvent) (int, error) {
