@@ -31,6 +31,8 @@ func NewSupervisor() *Supervisor {
 func (s *Supervisor) Run(ctx context.Context, configFile string) error {
 	// handle interrupt signal
 	ctx, cancel := context.WithCancel(context.Background())
+	// Ensure the signal-watching goroutine below exits when Run returns, even without a signal.
+	defer cancel()
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(c)
@@ -52,33 +54,83 @@ func (s *Supervisor) Run(ctx context.Context, configFile string) error {
 
 	initLogger(cfg.Logger)
 
-	for {
+	// runServiceLoop is the restart loop. It is a package-level function so the restart semantics can be
+	// exercised with fakes, without a live Postgres or Snowflake.
+	return runServiceLoop(ctx, cfg, newServiceRunner(ctx, cfg), restartDelay)
+}
+
+// restartDelay is how long the supervisor waits before rebuilding the replication slot after a schema change.
+const restartDelay = time.Second * 10
+
+// serviceRunner creates and runs one instance of the sync service.
+type serviceRunner func(ctx context.Context) (runErr error, cleanup func())
+
+// newServiceRunner builds a runner that connects to Postgres and Snowflake. Cleanup releases whatever was
+// constructed, even if construction only partially succeeded.
+func newServiceRunner(ctx context.Context, cfg *config.Config) serviceRunner {
+	return func(ctx context.Context) (error, func()) {
 		pgxConn, replConn, err := initPgxConnections(ctx, cfg.Postgres)
 		if err != nil {
 			logrus.WithError(err).Fatalln("error creating postgres client")
 		}
 		sfConn, err := initSnowflakeConnection(cfg.Snowflake)
 		if err != nil {
+			if pgxConn != nil {
+				pgxConn.Close()
+			}
+			if replConn != nil {
+				_ = replConn.Close(context.Background())
+			}
 			logrus.WithError(err).Fatalln("error creating snowflake client")
 		}
 		snowflakePublisher, err := snowflake.NewTarget(ctx, sfConn, cfg.Snowflake.Database, cfg.Snowflake.Schema)
 		if err != nil {
+			if pgxConn != nil {
+				pgxConn.Close()
+			}
+			if replConn != nil {
+				_ = replConn.Close(context.Background())
+			}
+			_ = sfConn.Close()
 			logrus.WithError(err).Fatalln("error creating snowflake target")
 		}
 		logrus.Infoln(snowflakePublisher)
 		srv, err := service.NewService(cfg, pgxConn, replConn, snowflakePublisher)
 		if err != nil {
+			pgxConn.Close()
+			_ = replConn.Close(context.Background())
+			_ = sfConn.Close()
 			logrus.WithError(err).Fatalln("error creating sync service")
 		}
-		if err := srv.Run(ctx); err == stream.ErrRelationChanged {
-			logrus.Infoln("sleeping 10 seconds before restarting")
-			time.Sleep(time.Second * 10)
-		} else {
-			if err := srv.Stop(ctx); err != nil {
-				logrus.WithError(err).Fatalln("error stopping service")
+		return srv.Run(ctx), func() {
+			// Always perform cleanup with a live context: after a signal the run context is already
+			// cancelled, but the connections still need to be released.
+			if err := srv.Stop(context.Background()); err != nil {
+				logrus.WithError(err).Warnln("error stopping service")
 			}
-			return err
 		}
+	}
+}
+
+// runServiceLoop runs services until one of them terminates without requesting a restart. A service returns
+// stream.ErrRelationChanged when the table schema changed; in that case it has already released its replication
+// connection, pool, and target, and the loop waits briefly before creating a fresh service (and thus a fresh
+// replication slot) that resumes from the last acknowledged LSN.
+func runServiceLoop(ctx context.Context, cfg *config.Config, runner serviceRunner, delay time.Duration) error {
+	for {
+		runErr, cleanup := runner(ctx)
+		if runErr == stream.ErrRelationChanged {
+			cleanup()
+			logrus.Infoln("sleeping before restarting after relation change")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			continue
+		}
+		cleanup()
+		return runErr
 	}
 }
 
@@ -135,6 +187,7 @@ func initPgxConnections(ctx context.Context, cfg config.PostgresCfg) (*pgxpool.P
 	}
 	connConfig, err := pgxpool.ParseConfig(cfg.Connection)
 	if err != nil {
+		_ = replConn.Close(context.Background())
 		return nil, nil, err
 	}
 	connConfig.ConnConfig.Logger = logrusadapter.NewLogger(logrus.New())
@@ -143,6 +196,10 @@ func initPgxConnections(ctx context.Context, cfg config.PostgresCfg) (*pgxpool.P
 	// when the underlying table has changed
 	connConfig.ConnConfig.BuildStatementCache = nil
 	pgxConn, err := pgxpool.ConnectConfig(ctx, connConfig)
+	if err != nil {
+		_ = replConn.Close(context.Background())
+		return nil, nil, err
+	}
 	return pgxConn, replConn, nil
 }
 

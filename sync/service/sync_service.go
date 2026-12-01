@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgconn"
 	"github.com/jackc/pglogrepl"
@@ -28,6 +29,9 @@ type service struct {
 	pool          *pgxpool.Pool
 	relationNames []pgx.Identifier
 	streamer      *stream.Stream
+
+	stopOnce sync.Once
+	stopErr  error
 }
 
 // NewService create and initialize new service instance.
@@ -79,7 +83,7 @@ func (s *service) Run(ctx context.Context) error {
 		logrus.Infoln("replication slot does not exist. Creating.")
 		snapshotName, err := s.streamer.CreateSlot(ctx)
 		if err != nil {
-			logrus.Fatalln(err)
+			return fmt.Errorf("could not create replication slot: %w", err)
 		}
 		// Sync initial snapshot from postgres to the target
 		if err := s.snapshotToTarget(ctx, snapshotName); err != nil {
@@ -93,37 +97,65 @@ func (s *service) Run(ctx context.Context) error {
 	if relationsMatch, err := s.verifyRelations(ctx); err != nil {
 		return fmt.Errorf("could not verify relations: %w", err)
 	} else if !relationsMatch {
-		// Relation schema has deviated, drop replication slot, and return
-		// with ErrRelationChanged.
-		// Replication connection must be closed to drop replication slot
-		if err := s.streamer.Close(ctx); err != nil {
+		// Relation schema has deviated. The caller restarts the service so that tables can be
+		// re-created from a fresh snapshot.
+		// The replication connection must be released before the replication slot can be dropped.
+		if err := s.restartForRelationChange(ctx); err != nil {
 			return err
-		}
-		if err := s.dropReplicationSlot(ctx); err != nil {
-			return fmt.Errorf("could not delete replication slot: %w", err)
-		}
-		if err := s.Stop(ctx); err != nil {
-			return fmt.Errorf("could not close connections: %w", err)
 		}
 		return stream.ErrRelationChanged
 	}
 
 	if err := s.streamer.Stream(ctx); err == stream.ErrRelationChanged {
-		// Relation schema has deviated, drop replication slot, and return
-		// with ErrRelationChanged.
-		// Replication connection must be closed to drop replication slot
-		if err := s.streamer.Close(ctx); err != nil {
+		// Relation schema has deviated. The caller restarts the service so that tables can be
+		// re-created from a fresh snapshot.
+		// The replication connection must be released before the replication slot can be dropped.
+		if err := s.restartForRelationChange(ctx); err != nil {
 			return err
 		}
-		if err := s.dropReplicationSlot(ctx); err != nil {
-			return fmt.Errorf("could not delete replication slot: %w", err)
-		}
-		if err := s.Stop(ctx); err != nil {
-			return fmt.Errorf("could not close connections: %w", err)
-		}
-		return err
+		return stream.ErrRelationChanged
 	} else if err != nil {
+		// Streaming stopped for another reason. Always release resources before returning so the
+		// caller can reconnect from the last acknowledged LSN without lingering connections.
+		if stopErr := s.Stop(context.Background()); stopErr != nil {
+			logrus.WithError(stopErr).Warnln("error stopping service after streaming failure")
+		}
+		if ctx.Err() != nil {
+			// Shutdown was requested (SIGINT/SIGTERM). The in-flight batch was either committed and
+			// acknowledged or abandoned without acknowledgement; report a clean cancellation.
+			return ctx.Err()
+		}
 		return fmt.Errorf("unhandled error during streaming: %w", err)
+	}
+	return nil
+}
+
+// restartForRelationChange performs the cleanup required before a restart: the streaming pipeline is already
+// stopped, so this closes the replication connection, drops the replication slot, and closes the pool and target.
+// Every step is attempted even if an earlier one fails, so a restart can never leave old connections behind.
+func (s *service) restartForRelationChange(ctx context.Context) error {
+	// Cleanup must not depend on the caller's context: on SIGINT/SIGTERM it is already cancelled, but the
+	// replication connection still has to be released before the slot can be dropped.
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Replication connection must be closed before the replication slot can be dropped
+	closeErr := s.streamer.Close(cleanupCtx)
+	if closeErr != nil {
+		logrus.WithError(closeErr).Warnln("could not close replication connection")
+	}
+	dropErr := s.dropReplicationSlot(cleanupCtx)
+	if dropErr != nil {
+		logrus.WithError(dropErr).Warnln("could not delete replication slot")
+	}
+	// Stop closes the pool and the target and is idempotent, so the supervisor's cleanup after this call
+	// is a no-op.
+	stopErr := s.Stop(cleanupCtx)
+	if dropErr != nil {
+		return fmt.Errorf("could not delete replication slot: %w", dropErr)
+	}
+	if stopErr != nil {
+		return fmt.Errorf("could not close connections: %w", stopErr)
 	}
 	return nil
 }
@@ -184,7 +216,9 @@ func (s *service) snapshotToTarget(ctx context.Context, consistentSnapshotName s
 	// but each requires a query to Postgres within the same transaction (in order
 	// to make a consistent snapshot).
 	var wg sync.WaitGroup
-	wg.Add(len(s.relationNames))
+	// errCh collects the first error from any target goroutine so that a failure does not leave
+	// the producer writing into a pipe with no reader (which would block forever).
+	errCh := make(chan error, len(s.relationNames))
 	for _, relationName := range s.relationNames {
 		logrus.Infoln("Starting snapshot for relation:", relationName.Sanitize())
 		rel, err := s.introspectRelation(ctx, snapshotTx, relationName)
@@ -194,46 +228,87 @@ func (s *service) snapshotToTarget(ctx context.Context, consistentSnapshotName s
 
 		reader, writer := io.Pipe()
 
+		wg.Add(1)
 		// Start goroutine where the target will read from the pipe
 		go func() {
+			defer wg.Done()
+			// Always drain/close the read side so the producer is never left blocked.
+			defer reader.Close()
 			if err := s.target.InitializeRelation(ctx, rel, reader); err != nil {
-				// TODO: better error handling here
-				panic(fmt.Errorf("could not write snapshot: %w", err))
+				errCh <- fmt.Errorf("could not write snapshot: %w", err)
 			}
-			wg.Done()
 		}()
 
 		// Write to the pipe from postgres
-		if _, err := snapshotTx.Conn().PgConn().CopyTo(ctx, writer, fmt.Sprintf("copy %s to stdout with (format csv, header true)", relationName.Sanitize())); err != nil {
-			return fmt.Errorf("could not copy to writer: %w", err)
+		_, copyErr := snapshotTx.Conn().PgConn().CopyTo(ctx, writer, fmt.Sprintf("copy %s to stdout with (format csv, header true)", relationName.Sanitize()))
+		// Close the pipe, which causes the consumer to finish. Closing with an error makes the
+		// reader return that error instead of silently treating a truncated stream as complete.
+		if copyErr != nil {
+			_ = writer.CloseWithError(copyErr)
+		} else {
+			_ = writer.Close()
+		}
+		if copyErr != nil {
+			wg.Wait()
+			return fmt.Errorf("could not copy to writer: %w", copyErr)
 		}
 
-		// Close the pipe, which causes the consumer to finish
-		if err := writer.Close(); err != nil {
-			return fmt.Errorf("could not close writer: %w", err)
+		// If the target failed, stop feeding further relations.
+		select {
+		case err := <-errCh:
+			wg.Wait()
+			return err
+		default:
 		}
 		logrus.Infoln("Completed snapshot for relation:", relationName.Sanitize())
-
 	}
 	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+	}
 
 	return nil
 }
 
-// Stop closes functions and finishes
+// Stop closes the target, the Postgres pool, and the replication connection. It is safe to call more than once
+// and always attempts every cleanup step, even if an earlier one fails, so no connection is left dangling.
 func (s *service) Stop(ctx context.Context) error {
-	var err error
-	err = s.target.Close(ctx)
-	if err != nil {
-		return err
-	}
-	s.pool.Close()
-	err = s.streamer.Close(ctx)
-	if err != nil {
-		return err
+	s.stopOnce.Do(func() {
+		var errs []error
+		if s.target != nil {
+			if err := s.target.Close(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("close target: %w", err))
+			}
+		}
+		if s.pool != nil {
+			s.pool.Close()
+		}
+		if s.streamer != nil {
+			if err := s.streamer.Close(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("close replication connection: %w", err))
+			}
+		}
+		s.stopErr = joinErrors(errs)
+	})
+	if s.stopErr != nil {
+		return s.stopErr
 	}
 	logrus.Infoln("service was stopped")
 	return nil
+}
+
+// joinErrors combines multiple cleanup errors without requiring Go 1.20+.
+func joinErrors(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	default:
+		return fmt.Errorf("%v; %w", errs[0], joinErrors(errs[1:]))
+	}
 }
 
 func (s *service) replicationSlotStatus(ctx context.Context) (bool, pglogrepl.LSN, error) {
