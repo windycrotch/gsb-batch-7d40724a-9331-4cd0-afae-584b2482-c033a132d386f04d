@@ -57,6 +57,7 @@ func tableOpenAPIComponentSchema(ctx context.Context) *plugin.Table {
 			{Name: "required", Description: "If true, the property must be defined.", Type: proto.ColumnType_JSON},
 			{Name: "properties", Description: "Describes the schema properties.", Type: proto.ColumnType_JSON},
 			{Name: "path", Description: "Path to the file.", Type: proto.ColumnType_STRING},
+			{Name: "parse_error", Description: "The reason the file failed to parse. Null for files that were parsed successfully - an empty result set for a parsed file means the file does not define this object.", Type: proto.ColumnType_STRING},
 		},
 	}
 }
@@ -66,6 +67,10 @@ type openAPIComponentSchema struct {
 	Name string
 	openapi3.Schema
 	Properties map[string]interface{}
+	// ParseError is set (and all other fields left empty) when the file could
+	// not be parsed, so a broken file shows up as a single recognisable row
+	// instead of failing the whole query.
+	ParseError string
 }
 
 //// LIST FUNCTION
@@ -78,8 +83,12 @@ func listOpenAPIComponentSchemas(ctx context.Context, d *plugin.QueryData, h *pl
 	// Get the parsed contents
 	doc, err := getDoc(ctx, d, path)
 	if err != nil {
-		plugin.Logger(ctx).Error("openapi_component_schema.listOpenAPIComponentSchemas", "parse_error", err)
-		return nil, err
+		// Do not fail the whole query for a single broken file - stream a
+		// recognisable failure row (path and parse_error set, everything else
+		// null) so remaining files still produce their rows.
+		plugin.Logger(ctx).Warn("openapi_component_schema.listOpenAPIComponentSchemas", "parse_error", err, "path", path)
+		d.StreamListItem(ctx, openAPIComponentSchema{Path: path, ParseError: err.Error()})
+		return nil, nil
 	}
 
 	// Return nil, if no schemas object defined
@@ -89,16 +98,16 @@ func listOpenAPIComponentSchemas(ctx context.Context, d *plugin.QueryData, h *pl
 
 	// For each schema, scan its arguments
 	for k, v := range doc.Components.Schemas {
+		// Context may get cancelled due to manual cancellation or if the limit has been reached
+		if rowsRemaining(ctx, d) == 0 {
+			return nil, nil
+		}
+
 		properties := map[string]interface{}{}
 		for i, j := range v.Value.Properties {
 			properties[i] = j.Value
 		}
-		d.StreamListItem(ctx, openAPIComponentSchema{path, k, *v.Value, properties})
-
-		// Context may get cancelled due to manual cancellation or if the limit has been reached
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
+		d.StreamListItem(ctx, openAPIComponentSchema{Path: path, Name: k, Schema: *v.Value, Properties: properties})
 	}
 
 	return nil, nil

@@ -1,0 +1,5 @@
+openapi: 3.0.0
+info:
+  title: Minimal API
+  description: A valid OpenAPI document that defines no paths, servers or components.
+  version: 0.1.0

@@ -35,6 +35,7 @@ func tableOpenAPIComponentHeader(ctx context.Context) *plugin.Table {
 			{Name: "schema", Description: "The schema of the header.", Type: proto.ColumnType_JSON, Transform: transform.FromField("Schema.Value")},
 			{Name: "schema_ref", Description: "The schema reference of the header.", Type: proto.ColumnType_STRING, Transform: transform.FromField("Schema.Ref").Transform(transform.NullIfZeroValue)},
 			{Name: "path", Description: "Path to the file.", Type: proto.ColumnType_STRING},
+			{Name: "parse_error", Description: "The reason the file failed to parse. Null for files that were parsed successfully - an empty result set for a parsed file means the file does not define this object.", Type: proto.ColumnType_STRING},
 		},
 	}
 }
@@ -43,6 +44,10 @@ type openAPIComponentHeader struct {
 	Path string
 	Key  string
 	openapi3.Header
+	// ParseError is set (and all other fields left empty) when the file could
+	// not be parsed, so a broken file shows up as a single recognisable row
+	// instead of failing the whole query.
+	ParseError string
 }
 
 //// LIST FUNCTION
@@ -55,8 +60,12 @@ func listOpenAPIComponentHeaders(ctx context.Context, d *plugin.QueryData, h *pl
 	// Get the parsed contents
 	doc, err := getDoc(ctx, d, path)
 	if err != nil {
-		plugin.Logger(ctx).Error("openapi_component_header.listOpenAPIComponentHeaders", "parse_error", err)
-		return nil, err
+		// Do not fail the whole query for a single broken file - stream a
+		// recognisable failure row (path and parse_error set, everything else
+		// null) so remaining files still produce their rows.
+		plugin.Logger(ctx).Warn("openapi_component_header.listOpenAPIComponentHeaders", "parse_error", err, "path", path)
+		d.StreamListItem(ctx, openAPIComponentHeader{Path: path, ParseError: err.Error()})
+		return nil, nil
 	}
 
 	// Return nil, if no headers object defined
@@ -66,12 +75,12 @@ func listOpenAPIComponentHeaders(ctx context.Context, d *plugin.QueryData, h *pl
 
 	// For each header, scan its arguments
 	for k, v := range doc.Components.Headers {
-		d.StreamListItem(ctx, openAPIComponentHeader{path, k, *v.Value})
-
 		// Context may get cancelled due to manual cancellation or if the limit has been reached
-		if d.RowsRemaining(ctx) == 0 {
+		if rowsRemaining(ctx, d) == 0 {
 			return nil, nil
 		}
+
+		d.StreamListItem(ctx, openAPIComponentHeader{Path: path, Key: k, Header: *v.Value})
 	}
 
 	return nil, nil

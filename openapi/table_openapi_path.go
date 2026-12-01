@@ -41,6 +41,7 @@ func tableOpenAPIPath(ctx context.Context) *plugin.Table {
 			{Name: "external_docs", Description: "Additional external documentation for this operation.", Type: proto.ColumnType_JSON, Transform: transform.FromField("Operation.ExternalDocs")},
 			{Name: "tags", Description: "A list of tags for API documentation control.", Type: proto.ColumnType_JSON, Transform: transform.FromField("Operation.Tags")},
 			{Name: "path", Description: "Path to the file.", Type: proto.ColumnType_STRING},
+			{Name: "parse_error", Description: "The reason the file failed to parse. Null for files that were parsed successfully - an empty result set for a parsed file means the file does not define this object.", Type: proto.ColumnType_STRING},
 		},
 	}
 }
@@ -50,6 +51,10 @@ type openAPIPath struct {
 	ApiPath   string
 	Method    string
 	Operation *openapi3.Operation
+	// ParseError is set (and all other fields left empty) when the file could
+	// not be parsed, so a broken file shows up as a single recognisable row
+	// instead of failing the whole query.
+	ParseError string
 }
 
 //// LIST FUNCTION
@@ -62,8 +67,12 @@ func listOpenAPIPaths(ctx context.Context, d *plugin.QueryData, h *plugin.Hydrat
 	// Get the parsed contents
 	doc, err := getDoc(ctx, d, path)
 	if err != nil {
-		plugin.Logger(ctx).Error("openapi_path.listOpenAPIPaths", "parse_error", err)
-		return nil, err
+		// Do not fail the whole query for a single broken file - stream a
+		// recognisable failure row (path and parse_error set, everything else
+		// null) so remaining files still produce their rows.
+		plugin.Logger(ctx).Warn("openapi_path.listOpenAPIPaths", "parse_error", err, "path", path)
+		d.StreamListItem(ctx, openAPIPath{Path: path, ParseError: err.Error()})
+		return nil, nil
 	}
 
 	// For each path, scan its arguments
@@ -76,17 +85,17 @@ func listOpenAPIPaths(ctx context.Context, d *plugin.QueryData, h *plugin.Hydrat
 				continue
 			}
 
+			// Context may get cancelled due to manual cancellation or if the limit has been reached
+			if rowsRemaining(ctx, d) == 0 {
+				return nil, nil
+			}
+
 			d.StreamListItem(ctx, openAPIPath{
 				Path:      path,
 				ApiPath:   p.Join(apiPath, op),
 				Method:    strings.ToUpper(op),
 				Operation: operation,
 			})
-
-			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
 		}
 	}
 

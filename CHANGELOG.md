@@ -1,3 +1,16 @@
+## Unreleased
+
+_What's new?_
+
+- Added a `parse_error` column to all tables. When a matched file cannot be parsed, the query no longer fails; instead each table returns a single row for that file with `path` and `parse_error` set (all other columns null), while rows for the remaining valid files are returned as usual.
+
+_Enhancements_
+
+- Files matched by multiple configured `paths` patterns are now parsed and returned only once per query.
+- Parse results are now cached per connection and per file path, so a file is parsed at most once even when queries run concurrently, and results are never shared between files or connections. Parse failures are cached briefly (30s) so fixed files are picked up again quickly.
+- Local `paths` sources (files, directories and glob patterns, including `**` recursive matching) are now resolved by the plugin itself, fixing empty results and panics on Windows.
+- Queries now stop streaming rows as soon as the row limit is reached or the query is cancelled, instead of streaming one extra row first.
+
 ## v1.3.0 [2026-11-13]
 
 _Dependencies_

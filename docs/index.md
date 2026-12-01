@@ -245,3 +245,21 @@ connection "openapi" {
 ```
 
 
+
+### Handling Files That Fail to Parse
+
+If a matched file cannot be parsed as an OpenAPI definition, the query no longer fails. Instead, every table returns one row for the broken file with the `path` column set to the file and the `parse_error` column set to the failure reason; all other columns are null. Rows for the remaining, valid files are returned as usual.
+
+```sql
+select
+  path,
+  parse_error
+from
+  openapi_info
+where
+  parse_error is not null;
+```
+
+This makes the two "empty" cases distinguishable: a file that parsed successfully but does not define an object simply returns no rows for that table (`parse_error` is null for all of its rows), while a file that failed to parse returns exactly one row with `parse_error` set.
+
+When multiple configured `paths` patterns match the same file, the file is parsed and returned only once per query. Querying a specific file with a `path` equals qualifier (e.g., `where path = '/path/to/dir/main.yaml'`) scans only that file, so a broken file queried directly returns just its single `parse_error` row.

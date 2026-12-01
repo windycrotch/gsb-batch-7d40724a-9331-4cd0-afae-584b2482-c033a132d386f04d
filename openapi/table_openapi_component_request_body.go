@@ -26,6 +26,7 @@ func tableOpenAPIComponentRequestBody(ctx context.Context) *plugin.Table {
 			{Name: "required", Description: "True, if the request body is required.", Type: proto.ColumnType_BOOL},
 			{Name: "content", Description: "The content of the request body.", Type: proto.ColumnType_JSON},
 			{Name: "path", Description: "Path to the file.", Type: proto.ColumnType_STRING},
+			{Name: "parse_error", Description: "The reason the file failed to parse. Null for files that were parsed successfully - an empty result set for a parsed file means the file does not define this object.", Type: proto.ColumnType_STRING},
 		},
 	}
 }
@@ -35,6 +36,10 @@ type openAPIComponentRequestBody struct {
 	Key     string
 	Content []map[string]interface{}
 	Raw     openapi3.RequestBody
+	// ParseError is set (and all other fields left empty) when the file could
+	// not be parsed, so a broken file shows up as a single recognisable row
+	// instead of failing the whole query.
+	ParseError string
 }
 
 //// LIST FUNCTION
@@ -46,8 +51,12 @@ func listOpenAPIComponentRequestBodies(ctx context.Context, d *plugin.QueryData,
 
 	doc, err := getDoc(ctx, d, path)
 	if err != nil {
-		plugin.Logger(ctx).Error("openapi_component_request_body.listOpenAPIComponentRequestBodies", "parse_error", err)
-		return nil, err
+		// Do not fail the whole query for a single broken file - stream a
+		// recognisable failure row (path and parse_error set, everything else
+		// null) so remaining files still produce their rows.
+		plugin.Logger(ctx).Warn("openapi_component_request_body.listOpenAPIComponentRequestBodies", "parse_error", err, "path", path)
+		d.StreamListItem(ctx, openAPIComponentRequestBody{Path: path, ParseError: err.Error()})
+		return nil, nil
 	}
 
 	// Return nil, if no request bodies object defined
@@ -57,6 +66,11 @@ func listOpenAPIComponentRequestBodies(ctx context.Context, d *plugin.QueryData,
 
 	// For each request body, scan its arguments
 	for k, v := range doc.Components.RequestBodies {
+		// Context may get cancelled due to manual cancellation or if the limit has been reached
+		if rowsRemaining(ctx, d) == 0 {
+			return nil, nil
+		}
+
 		requestBodyObject := openAPIComponentRequestBody{
 			Path: path,
 			Key:  k,
@@ -73,11 +87,6 @@ func listOpenAPIComponentRequestBodies(ctx context.Context, d *plugin.QueryData,
 		}
 		requestBodyObject.Raw = *v.Value
 		d.StreamListItem(ctx, requestBodyObject)
-
-		// Context may get cancelled due to manual cancellation or if the limit has been reached
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
 	}
 
 	return nil, nil

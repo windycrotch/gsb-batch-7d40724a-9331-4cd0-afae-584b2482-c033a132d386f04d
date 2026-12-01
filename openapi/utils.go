@@ -3,11 +3,10 @@ package openapi
 import (
 	"context"
 	"errors"
-	"fmt"
+	"path/filepath"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	filehelpers "github.com/turbot/go-kit/files"
-	"github.com/turbot/steampipe-plugin-sdk/v6/memoize"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 )
 
@@ -17,12 +16,21 @@ type filePath struct {
 	Path string
 }
 
+// rowsRemaining reports how many more rows may be streamed for the query; the
+// query is done when it returns 0 (row limit reached or context cancelled).
+// It is a variable so tests driving the list functions with a hand-built
+// plugin.QueryData can substitute a fake limit/cancellation check.
+var rowsRemaining = func(ctx context.Context, d *plugin.QueryData) int64 {
+	return d.RowsRemaining(ctx)
+}
+
 func listOpenAPIFiles(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	// #1 - Path via qual
 
 	// If the path was requested through qualifier then match it exactly. Globs
 	// are not supported in this context since the output value for the column
-	// will never match the requested value.
+	// will never match the requested value. Only this file is scanned - the
+	// configured paths are not touched.
 	quals := d.EqualsQuals
 	if quals["path"] != nil {
 		d.StreamListItem(ctx, filePath{Path: quals["path"].GetStringValue()})
@@ -38,74 +46,53 @@ func listOpenAPIFiles(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrat
 		return nil, errors.New("paths must be configured")
 	}
 
-	// Gather file path matches for the glob
-	var matches []string
-	paths := openAPIConfig.Paths
-	for _, i := range paths {
+	// Multiple glob patterns may match the same file. Track the files that
+	// have already been streamed so that each file is parsed and returned
+	// only once per query.
+	seen := make(map[string]struct{})
+	for _, i := range openAPIConfig.Paths {
 
 		// List the files in the given source directory
-		files, err := d.GetSourceFiles(i)
+		files, err := resolveSourceFiles(ctx, d, i)
 		if err != nil {
 			return nil, err
 		}
-		matches = append(matches, files...)
-	}
 
-	// Sanitize the matches to ignore the directories
-	for _, i := range matches {
+		for _, f := range files {
 
-		// Ignore directories
-		if filehelpers.DirectoryExists(i) {
-			continue
+			// Ignore directories
+			if filehelpers.DirectoryExists(f) {
+				continue
+			}
+
+			// Normalise to an absolute, cleaned path for the duplicate check
+			// so the same file matched through different globs (or path
+			// separators) is only streamed once
+			key, err := filepath.Abs(f)
+			if err != nil {
+				key = f
+			}
+			key = filepath.Clean(key)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+
+			// Stop if the query was cancelled or the row limit was reached
+			if rowsRemaining(ctx, d) == 0 {
+				return nil, nil
+			}
+			d.StreamListItem(ctx, filePath{Path: f})
 		}
-		d.StreamListItem(ctx, filePath{Path: i})
 	}
 
 	return nil, nil
 }
 
-// getDoc returns the parsed contents of the specified file
+// getDoc returns the parsed contents of the specified file. The parse result
+// (including failures) is cached per connection and per file path, so a file
+// is parsed at most once even when queries run concurrently, and results are
+// never shared between different files or connections.
 func getDoc(ctx context.Context, d *plugin.QueryData, path string) (*openapi3.T, error) {
-	// Create custom hydrate data to pass through the path. Hydrate data
-	// is normally per-column, but we can hijack it for this case to pass
-	// through the context we need.
-	h := &plugin.HydrateData{Item: path}
-	i, err := getDocCached(ctx, d, h)
-	if err != nil {
-		return nil, err
-	}
-	return i.(*openapi3.T), nil
-}
-
-// Cached form of getDoc, using the per-connection and parallel safe
-// Memoize() method.
-var getDocCached = plugin.HydrateFunc(getDocUncached).Memoize(memoize.WithCacheKeyFunction(getDocCacheKey))
-
-// getDoc is per-path, but Memoize() is per-connection, so a setup
-// a custom cache key with path information in it.
-func getDocCacheKey(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	// Extract the path from the hydrate data. This is not per-row data,
-	// but a clever pass through of context for our case.
-	path := h.Item.(string)
-	key := fmt.Sprintf("getDoc-%s", path)
-	return key, nil
-}
-
-// getDocUncached is the actual implementation of getDoc, which should
-// be run only once per path per connection. Do not call this directly, use
-// getDoc instead.
-func getDocUncached(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	// Extract the path from the hydrate data. This is not per-row data,
-	// but a clever pass through of context for our case.
-	path := h.Item.(string)
-
-	doc, err := openapi3.NewLoader().LoadFromFile(path)
-	if err != nil {
-		plugin.Logger(ctx).Error("getDocUncached", "file_error", err, "path", path)
-		return nil, fmt.Errorf("failed to load file %s: %v", path, err)
-	}
-
-	plugin.Logger(ctx).Debug("getDocUncached", "connection_name", d.Connection.Name, "path", path, "status", "done")
-
-	return doc, nil
+	return docCacheForConnection(ctx, d).get(path)
 }
