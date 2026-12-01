@@ -144,6 +144,11 @@ curl -X POST http://localhost:8084/v1/data/pipes/TESTDB/PUBLIC/my_pipe/insertFil
   -d '{"files":[{"path":"data/file1.csv","size":1024}]}'
 ```
 
+Each `POST /_miniflake/reset` starts a new result cycle: query IDs from before
+the reset answer `000709` at `GET /queries/{id}/result` and are no longer
+reported as `SUCCESS` by `/monitoring/queries/{id}`, so a finished query's
+answer cannot leak from one CI batch into the next.
+
 To set the data directory, stage directory, or port, use flags at startup:
 
 ```bash

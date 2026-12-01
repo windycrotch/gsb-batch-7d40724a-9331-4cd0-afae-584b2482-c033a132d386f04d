@@ -6,6 +6,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **Query results no longer bleed across `POST /_miniflake/reset` cycles.**
+  A query ID now belongs to the reset cycle it was submitted in: after a
+  reset returns, `GET /queries/{id}/result` for a pre-reset ID fails with
+  `000709` (the same shape as an ID that never existed) and
+  `/monitoring/queries/{id}` no longer reports `SUCCESS` for it. Answers
+  recorded before the reset stay readable until the reset returns, answers
+  from a query still executing when the reset lands are filed under the
+  pre-reset cycle and never surface afterwards, and a failed reset leaves
+  the current cycle (and its results) intact. Each answer is also scoped to
+  the session that submitted it; the storage bound still applies, enforced
+  within the current cycle only.
+
 ## [0.2.1] - 2026-11-18
 
 ### Added

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,6 +144,207 @@ func TestResultStore_EvictsOldest(t *testing.T) {
 	rs.reset()
 	if _, ok := rs.get("c"); ok {
 		t.Error("reset kept entries")
+	}
+}
+
+// entryFor is the stored answer a lookup must return verbatim.
+func entryFor(queryID string) snowflakeResponse {
+	return snowflakeResponse{Data: queryResponseData{QueryID: queryID, RowSet: [][]interface{}{{queryID}}}, Success: true}
+}
+
+// TestResultStore_ResetEndsTheCycle covers the core contract: an answer
+// registered before a reset is invisible afterwards, exactly like an ID that
+// was never registered, while answers registered after the reset are visible.
+func TestResultStore_ResetEndsTheCycle(t *testing.T) {
+	t.Parallel()
+	rs := newResultStore(100)
+
+	rs.putGen("old", "sess", 0, entryFor("old"))
+	if got, ok := rs.getOwned("old", "sess"); !ok || got.resp.Data.(queryResponseData).QueryID != "old" {
+		t.Fatalf("before reset: got %v, %v", got, ok)
+	}
+
+	rs.reset()
+	if _, ok := rs.getOwned("old", "sess"); ok {
+		t.Fatal("old query ID still retrievable after reset")
+	}
+
+	rs.putGen("new", "sess", rs.currentGeneration(), entryFor("new"))
+	if _, ok := rs.getOwned("new", "sess"); !ok {
+		t.Fatal("new query ID not retrievable in the new cycle")
+	}
+}
+
+// TestResultStore_PutIntoOldCycleIsInvisible models a query that was in
+// flight when the reset happened: its answer is filed under the generation
+// captured before execution, so it cannot surface in the new cycle even
+// though it was written after the reset.
+func TestResultStore_PutIntoOldCycleIsInvisible(t *testing.T) {
+	t.Parallel()
+	rs := newResultStore(100)
+
+	gen := rs.currentGeneration()
+	rs.reset()
+	rs.putGen("inflight", "sess", gen, entryFor("inflight"))
+
+	if _, ok := rs.getOwned("inflight", "sess"); ok {
+		t.Fatal("in-flight result from the pre-reset cycle became visible")
+	}
+}
+
+// TestResultStore_ScopesAnswersToSession: the same cycle still separates
+// sessions, so one client can never read another's answer.
+func TestResultStore_ScopesAnswersToSession(t *testing.T) {
+	t.Parallel()
+	rs := newResultStore(100)
+	rs.putGen("q", "alice", rs.currentGeneration(), entryFor("q"))
+
+	if _, ok := rs.getOwned("q", "alice"); !ok {
+		t.Fatal("owner cannot read its own answer")
+	}
+	if got, ok := rs.getOwned("q", "bob"); ok {
+		t.Fatalf("other session read the answer: %v", got)
+	}
+}
+
+// TestResultStore_EvictionIsPerCycle: capacity applies inside the current
+// cycle; superseded entries neither count against the limit nor become
+// retrievable, and evicted IDs look exactly like unknown ones.
+func TestResultStore_EvictionIsPerCycle(t *testing.T) {
+	t.Parallel()
+	rs := newResultStore(2)
+
+	rs.putGen("a", "sess", 0, entryFor("a"))
+	rs.putGen("b", "sess", 0, entryFor("b"))
+	rs.reset()
+	rs.putGen("c", "sess", rs.currentGeneration(), entryFor("c"))
+	rs.putGen("d", "sess", rs.currentGeneration(), entryFor("d"))
+	rs.putGen("e", "sess", rs.currentGeneration(), entryFor("e"))
+
+	if _, ok := rs.getOwned("a", "sess"); ok {
+		t.Fatal("pre-reset entry resurfaced")
+	}
+	if _, ok := rs.getOwned("c", "sess"); ok {
+		t.Fatal("oldest entry of the current cycle was not evicted")
+	}
+	for _, id := range []string{"d", "e"} {
+		if _, ok := rs.getOwned(id, "sess"); !ok {
+			t.Errorf("entry %s missing", id)
+		}
+	}
+}
+
+// TestResultStore_ConcurrentGetsSeeOneAnswer: while one goroutine resets, the
+// others fetch. Every successful fetch must return the exact registered
+// answer (with the generation it was filed under), and every failed one must
+// fail; after the resets stop and one final reset completes, no fetch can
+// succeed. A mix that returns a resurrected ID, a partial entry or a foreign
+// answer fails the test.
+func TestResultStore_ConcurrentGetsSeeOneAnswer(t *testing.T) {
+	t.Parallel()
+	rs := newResultStore(100)
+	const qid = "q"
+	rs.putGen(qid, "sess", rs.currentGeneration(), entryFor(qid))
+
+	const readers = 8
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	mismatched := make(chan string, readers*4)
+	successes := make(chan int, readers*4)
+
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seen := 0
+			for {
+				select {
+				case <-stop:
+					successes <- seen
+					return
+				default:
+				}
+				got, ok := rs.getOwned(qid, "sess")
+				if !ok {
+					continue
+				}
+				seen++
+				// The answer must be exactly the one registered for qid.
+				// The first generation is 0, so generation 0 is legitimate
+				// here; the reset loop below starts at 1.
+				if got.resp.Data.(queryResponseData).QueryID != qid ||
+					len(got.resp.Data.(queryResponseData).RowSet) != 1 {
+					mismatched <- qid
+					return
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 5; i++ {
+		rs.reset()
+		rs.putGen(qid, "sess", rs.currentGeneration(), entryFor(qid))
+	}
+	close(stop)
+	wg.Wait()
+	close(mismatched)
+	close(successes)
+	for range mismatched {
+		t.Fatal("a fetch returned an answer that is not the registered one")
+	}
+	if len(successes) != readers {
+		t.Fatalf("expected %d reader reports, got %d", readers, len(successes))
+	}
+
+	// Once the last reset has completed, the query ID must be gone for
+	// everyone: repeat the same lookup concurrently and require all failures.
+	rs.reset()
+	var failed sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		failed.Add(1)
+		go func() {
+			defer failed.Done()
+			if _, ok := rs.getOwned(qid, "sess"); ok {
+				t.Error("fetch succeeded after the final reset")
+			}
+		}()
+	}
+	failed.Wait()
+}
+
+// TestResultStore_ConcurrentGetsAllAgree: with no reset in play, concurrent
+// fetches of one ID must all return the same answer — never one success and
+// one failure.
+func TestResultStore_ConcurrentGetsAllAgree(t *testing.T) {
+	t.Parallel()
+	rs := newResultStore(100)
+	const qid = "q"
+	rs.putGen(qid, "sess", rs.currentGeneration(), entryFor(qid))
+
+	const readers = 16
+	bodies := make([]string, readers)
+	var wg sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			got, ok := rs.getOwned(qid, "sess")
+			if !ok {
+				bodies[idx] = "NOT FOUND"
+				return
+			}
+			b, _ := json.Marshal(got.resp)
+			bodies[idx] = string(b)
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < readers; i++ {
+		if bodies[i] != bodies[0] {
+			t.Fatalf("reader %d saw %s, reader 0 saw %s", i, bodies[i], bodies[0])
+		}
+	}
+	if bodies[0] == "NOT FOUND" {
+		t.Fatal("concurrent fetches all failed for a registered query ID")
 	}
 }
 

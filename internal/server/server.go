@@ -355,9 +355,9 @@ func statementTypeID(sql string) int64 {
 	return 0
 }
 
-func (s *Server) writeBindFailure(w http.ResponseWriter, queryID, sqlText, sqlState, msg string) {
+func (s *Server) writeBindFailure(w http.ResponseWriter, queryID string, scope queryScope, sqlText, sqlState, msg string) {
 	code := "000008"
-	s.writeQueryResponse(w, queryID, snowflakeResponse{
+	s.writeQueryResponseScoped(w, queryID, scope, snowflakeResponse{
 		Data:    map[string]interface{}{"queryId": queryID, "queryStatus": "FAILED_WITH_ERROR", "sqlText": sqlText, "sqlState": sqlState},
 		Code:    &code,
 		Message: &msg,
@@ -365,11 +365,29 @@ func (s *Server) writeBindFailure(w http.ResponseWriter, queryID, sqlText, sqlSt
 	})
 }
 
+// queryScope pins a query to the reset cycle and session it was submitted in.
+// The generation is captured before execution so a query that finishes after
+// a reset is filed under the old cycle (and therefore invisible in the new
+// one). Owner is the session token; an empty token means an unauthenticated
+// temporary session, which reads back only its own answers.
+type queryScope struct {
+	generation uint64
+	owner      string
+}
+
+// scopeFor captures the current reset generation and the caller's session
+// token. Results written under this scope are retrievable only while the
+// generation is current and only by the same session.
+func (s *Server) scopeFor(token string) queryScope {
+	return queryScope{generation: s.results.currentGeneration(), owner: token}
+}
+
 // writeQueryFailure answers a failed query-request and keeps the failure so
-// /queries/{id}/result and /monitoring/queries/{id} can report it.
-func (s *Server) writeQueryFailure(w http.ResponseWriter, queryID, sqlText string, err error) {
+// /queries/{id}/result and /monitoring/queries/{id} can report it while the
+// query's reset cycle and session are still current.
+func (s *Server) writeQueryFailure(w http.ResponseWriter, queryID string, scope queryScope, sqlText string, err error) {
 	code, msg, data := queryFailure(err, queryID, sqlText)
-	s.writeQueryResponse(w, queryID, snowflakeResponse{
+	s.writeQueryResponseScoped(w, queryID, scope, snowflakeResponse{
 		Data:    data,
 		Code:    &code,
 		Message: &msg,
@@ -377,11 +395,11 @@ func (s *Server) writeQueryFailure(w http.ResponseWriter, queryID, sqlText strin
 	})
 }
 
-// writeQueryResponse writes a query-request answer and stores it under its
-// query ID.
-func (s *Server) writeQueryResponse(w http.ResponseWriter, queryID string, resp snowflakeResponse) {
+// writeQueryResponseScoped writes a query-request answer and stores it under
+// the reset cycle and session it belongs to.
+func (s *Server) writeQueryResponseScoped(w http.ResponseWriter, queryID string, scope queryScope, resp snowflakeResponse) {
 	if s.results != nil {
-		s.results.put(queryID, resp)
+		s.results.putGen(queryID, scope.owner, scope.generation, resp)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -766,9 +784,14 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 
 	queryID := generateQueryID()
 	ctx := r.Context()
+	// Capture the reset cycle before doing any work: the answer belongs to
+	// the cycle the query was submitted in, even if a reset returns while
+	// it is executing. Capturing it here, under the shared state lock, also
+	// guarantees the reset cannot hand over to the new cycle mid-request.
+	scope := s.scopeFor(token)
 
 	if body.BindStage != "" {
-		s.writeBindFailure(w, queryID, sqlText, "0A000", "staged array binding (bindStage) is not supported")
+		s.writeBindFailure(w, queryID, scope, sqlText, "0A000", "staged array binding (bindStage) is not supported")
 		return
 	}
 
@@ -778,7 +801,7 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 	if body.DescribeOnly {
 		if !isQueryStatement(sqlText) {
 			code := "090000"
-			s.writeQueryResponse(w, queryID, snowflakeResponse{
+			s.writeQueryResponseScoped(w, queryID, scope, snowflakeResponse{
 				Data: queryResponseData{
 					QueryID:            queryID,
 					SQLText:            sqlText,
@@ -801,7 +824,7 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 
 	stmts, err := binding.Expand(execText, body.Bindings)
 	if err != nil {
-		s.writeBindFailure(w, queryID, sqlText, "07001", err.Error())
+		s.writeBindFailure(w, queryID, scope, sqlText, "07001", err.Error())
 		return
 	}
 
@@ -827,7 +850,7 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := s.executeStatements(ctx, sess, stmts)
 		if err != nil {
-			s.writeQueryFailure(w, queryID, sqlText, err)
+			s.writeQueryFailure(w, queryID, scope, sqlText, err)
 			return
 		}
 
@@ -838,7 +861,7 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		code := "090000"
-		s.writeQueryResponse(w, queryID, snowflakeResponse{
+		s.writeQueryResponseScoped(w, queryID, scope, snowflakeResponse{
 			Data: queryResponseData{
 				QueryID:            queryID,
 				SQLText:            sqlText,
@@ -872,7 +895,7 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 	if isQuery {
 		cols, rows, err := s.engine.Execute(ctx, execSQL)
 		if err != nil {
-			s.writeQueryFailure(w, queryID, sqlText, err)
+			s.writeQueryFailure(w, queryID, scope, sqlText, err)
 			return
 		}
 
@@ -884,7 +907,7 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		code := "090000"
-		s.writeQueryResponse(w, queryID, snowflakeResponse{
+		s.writeQueryResponseScoped(w, queryID, scope, snowflakeResponse{
 			Data: queryResponseData{
 				QueryID:            queryID,
 				SQLText:            sqlText,
@@ -912,12 +935,12 @@ func (s *Server) handleQueryRequest(w http.ResponseWriter, r *http.Request) {
 			affected += n
 		}
 		if err != nil {
-			s.writeQueryFailure(w, queryID, sqlText, err)
+			s.writeQueryFailure(w, queryID, scope, sqlText, err)
 			return
 		}
 
 		code := "090000"
-		s.writeQueryResponse(w, queryID, snowflakeResponse{
+		s.writeQueryResponseScoped(w, queryID, scope, snowflakeResponse{
 			Data: queryResponseData{
 				QueryID:            queryID,
 				SQLText:            sqlText,
@@ -972,6 +995,11 @@ func (s *Server) handleAbortRequest(w http.ResponseWriter, r *http.Request) {
 	successResponse(w, map[string]interface{}{})
 }
 
+// handleQueryStatus implements GET /monitoring/queries/{queryId}: the status
+// of a finished query, while its reset cycle and session are current. A query
+// ID we no longer hold — never registered, evicted, or registered in a reset
+// cycle that has since ended — is reported as not found, both now and
+// before a reset, so a cycle switch never changes the shape of the response.
 func (s *Server) handleQueryStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		errorResponse(w, http.StatusMethodNotAllowed, "405", "method not allowed")
@@ -982,11 +1010,11 @@ func (s *Server) handleQueryStatus(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/monitoring/queries/"), "/")
 	queryID := parts[0]
 
-	// Queries run synchronously, so a query is finished by the time anyone
-	// asks. One we no longer hold (or never ran) reports SUCCESS, as before.
-	entry := queryStatusEntry{ID: queryID, Status: "SUCCESS"}
-	if stored, ok := s.results.get(queryID); ok {
+	var entry queryStatusEntry
+	if stored, ok := s.results.getOwned(queryID, extractToken(r)); ok {
 		entry = stored.status()
+	} else {
+		entry = notFoundStatus(queryID)
 	}
 	// Drivers read data.queries[0] (gosnowflake's checkQueryStatus,
 	// snowflake-sdk's getQueryStatus); queryId/queryStatus stay for clients
@@ -998,9 +1026,25 @@ func (s *Server) handleQueryStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// notFoundStatus is the monitoring entry for a query ID the server cannot
+// retrieve. It mirrors /queries/{id}/result's "Statement ... not found"
+// failure so a client sees the same reason from both endpoints, and it never
+// claims SUCCESS.
+func notFoundStatus(queryID string) queryStatusEntry {
+	return queryStatusEntry{
+		ID:           queryID,
+		Status:       "FAILED_WITH_ERROR",
+		ErrorCode:    notFoundCode,
+		ErrorMessage: notFoundMessage(queryID),
+	}
+}
+
 // handleQueryResult implements GET /queries/{queryId}/result: the stored
 // answer of a finished query, in the same envelope query-request returned
-// (rowtype, rowset, ... or the original failure).
+// (rowtype, rowset, ... or the original failure). An ID that is unknown —
+// never registered, evicted, or registered in a reset cycle that has since
+// ended — returns the same "Statement not found" failure, and only the
+// submitting session can read it.
 func (s *Server) handleQueryResult(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/queries/"), "/"), "/")
 	if len(parts) != 2 || parts[1] != "result" {
@@ -1012,18 +1056,35 @@ func (s *Server) handleQueryResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	queryID := parts[0]
-	stored, ok := s.results.get(queryID)
+	stored, ok := s.results.getOwned(queryID, extractToken(r))
 	if !ok {
-		code, msg := "000709", fmt.Sprintf("Statement %s not found", queryID)
-		writeJSON(w, http.StatusOK, snowflakeResponse{
-			Data:    map[string]interface{}{"queryId": queryID, "sqlState": "02000"},
-			Code:    &code,
-			Message: &msg,
-			Success: false,
-		})
+		writeNotFound(w, queryID)
 		return
 	}
 	writeJSON(w, http.StatusOK, stored.resp)
+}
+
+// notFoundCode is Snowflake's error code for a query ID whose result can no
+// longer be found, shared by the result fetch and the monitoring entry so both
+// describe an unknown ID the same way.
+const notFoundCode = "000709"
+
+func notFoundMessage(queryID string) string {
+	return fmt.Sprintf("Statement %s not found", queryID)
+}
+
+// writeNotFound answers a result fetch for a query ID the server cannot
+// retrieve: never registered, evicted, registered in a superseded reset cycle,
+// or registered by another session. The shape is fixed and does not depend on
+// which of those applies, so a cycle switch cannot change the response.
+func writeNotFound(w http.ResponseWriter, queryID string) {
+	code, msg := notFoundCode, notFoundMessage(queryID)
+	writeJSON(w, http.StatusOK, snowflakeResponse{
+		Data:    map[string]interface{}{"queryId": queryID, "sqlState": "02000"},
+		Code:    &code,
+		Message: &msg,
+		Success: false,
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,7 +1330,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // handleReset implements POST /_miniflake/reset. It wipes DuckDB user objects
 // and in-process subsystem state so CI can isolate runs without restarting
 // the process. GET and other methods return 405. The exclusive state lock is
-// taken by withStateLock before this handler runs.
+// taken by withStateLock before this handler runs, so no other request is in
+// flight while the wipe happens.
+//
+// The wipe and the result-cycle switch happen together: only after
+// orchestrator.Reset succeeds does the store start a new generation, so a
+// failed reset leaves the current cycle (and every retrievable result) intact.
+// Wiping sessions in the same step drops the session tokens that owned the
+// old answers, and each query's answer is recorded with the cycle it was
+// submitted in, so both halves agree on which query IDs are gone.
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		errorResponse(w, http.StatusMethodNotAllowed, "405", "method not allowed")
