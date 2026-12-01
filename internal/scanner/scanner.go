@@ -36,7 +36,15 @@ func (s *LogScanner) Start(ctx context.Context) error {
 			return fmt.Errorf("max retry reached for %s: %w", s.Container.Name, err)
 		}
 
-		time.Sleep(s.ReconnectDelay)
+		// Wait for the backoff delay, but wake immediately on cancellation so
+		// shutdown does not have to outlast a reconnect sleep.
+		timer := time.NewTimer(s.ReconnectDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 		since = time.Now() // Update `since` to avoid getting duplicates
 	}
 }

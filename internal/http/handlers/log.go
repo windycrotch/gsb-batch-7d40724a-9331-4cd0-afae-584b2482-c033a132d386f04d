@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"context"
 	"regexp"
 
 	"github.com/go-playground/validator/v10"
 	"github.com/gofiber/fiber/v2"
 	"github.com/ilyxenc/rattle/internal/database"
 	"github.com/ilyxenc/rattle/internal/models"
+	"github.com/ilyxenc/rattle/internal/rules"
 )
 
 func CreateLog(c *fiber.Ctx) error {
@@ -38,6 +40,8 @@ func CreateLog(c *fiber.Ctx) error {
 			Message: "Failed to create log",
 		})
 	}
+
+	rules.PublishChange(context.Background(), "log_exclusions")
 
 	return c.Status(fiber.StatusCreated).JSON(Res{
 		Message: "Log created",
@@ -118,6 +122,8 @@ func UpdateLog(c *fiber.Ctx) error {
 		})
 	}
 
+	rules.PublishChange(context.Background(), "log_exclusions")
+
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Log updated",
 	})
@@ -140,6 +146,8 @@ func DeleteLog(c *fiber.Ctx) error {
 			Message: "Log not found",
 		})
 	}
+
+	rules.PublishChange(context.Background(), "log_exclusions")
 
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Log deleted",

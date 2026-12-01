@@ -22,12 +22,42 @@ type ChangeWatcherManager struct {
 	watchers []*ChangeWatcher // All watchers
 	ticker   *time.Ticker     // Shared polling ticker
 	stopChan chan struct{}    // Channel to stop polling
+	stopOnce sync.Once        // Makes StopWatchers safe to call repeatedly
 	mu       sync.Mutex       // Mutex for thread-safe access
 }
 
 var watcherManager = &ChangeWatcherManager{
 	watchers: make([]*ChangeWatcher, 0),
 	stopChan: make(chan struct{}),
+}
+
+// RulesChangeHook, when set, is invoked after the polling watcher detects a
+// change in one of the rule tables (containers/log_exclusions/modes). The
+// scanner wires it to an immediate snapshot reload+reconcile so the 15s poll
+// acts as a fallback fast trigger rather than the only change path.
+// The hook must be non-blocking and safe for concurrent invocation.
+var RulesChangeHook func()
+
+// SetRulesChangeHook registers (or clears with nil) the rule-change hook.
+func SetRulesChangeHook(hook func()) {
+	RulesChangeHook = hook
+}
+
+// fireRulesChangeHook invokes the registered hook with panic protection so a
+// faulty hook can never kill the watcher goroutine.
+func fireRulesChangeHook() {
+	hook := RulesChangeHook
+	if hook == nil {
+		return
+	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Log.Errorf("Rules change hook panicked: %v", r)
+			}
+		}()
+		hook()
+	}()
 }
 
 // AddWatcher registers a new table + field(s) watcher and reload function
@@ -59,9 +89,15 @@ func StartWatchers(interval time.Duration) {
 	}()
 }
 
-// StopWatchers gracefully stops the polling goroutine
+// StopWatchers gracefully stops the polling goroutine. It is idempotent:
+// repeated calls never close the stop channel twice and never panic.
 func StopWatchers() {
-	close(watcherManager.stopChan)
+	watcherManager.stopOnce.Do(func() {
+		if watcherManager.ticker != nil {
+			watcherManager.ticker.Stop()
+		}
+		close(watcherManager.stopChan)
+	})
 }
 
 // runChecks executes checks for all registered watchers

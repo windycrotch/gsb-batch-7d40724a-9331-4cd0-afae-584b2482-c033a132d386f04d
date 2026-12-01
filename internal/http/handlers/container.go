@@ -10,6 +10,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/ilyxenc/rattle/internal/database"
 	"github.com/ilyxenc/rattle/internal/models"
+	"github.com/ilyxenc/rattle/internal/rules"
 )
 
 func CreateContainer(c *fiber.Ctx) error {
@@ -41,6 +42,10 @@ func CreateContainer(c *fiber.Ctx) error {
 			Message: "Failed to create container",
 		})
 	}
+
+	// Wake the scanner immediately (in-process bus + Postgres NOTIFY);
+	// the polling watcher remains as a fallback.
+	rules.PublishChange(context.Background(), "containers")
 
 	return c.Status(fiber.StatusCreated).JSON(Res{
 		Message: "Container created",
@@ -134,6 +139,8 @@ func UpdateContainer(c *fiber.Ctx) error {
 		})
 	}
 
+	rules.PublishChange(context.Background(), "containers")
+
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Container updated",
 	})
@@ -156,6 +163,8 @@ func DeleteContainer(c *fiber.Ctx) error {
 			Message: "Container not found",
 		})
 	}
+
+	rules.PublishChange(context.Background(), "containers")
 
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Container deleted",

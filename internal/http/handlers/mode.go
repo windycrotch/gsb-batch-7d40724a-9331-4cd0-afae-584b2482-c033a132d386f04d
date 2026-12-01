@@ -1,10 +1,13 @@
 package handlers
 
 import (
+	"context"
+
 	"github.com/go-playground/validator/v10"
 	"github.com/gofiber/fiber/v2"
 	"github.com/ilyxenc/rattle/internal/database"
 	"github.com/ilyxenc/rattle/internal/models"
+	"github.com/ilyxenc/rattle/internal/rules"
 )
 
 func GetFilteringMode(c *fiber.Ctx) error {
@@ -54,6 +57,8 @@ func UpdateFilteringMode(c *fiber.Ctx) error {
 			})
 		}
 
+		rules.PublishChange(context.Background(), "modes")
+
 		return c.Status(fiber.StatusOK).JSON(Res{
 			Message: "Filtering mode created",
 			Data:    newMode,
@@ -65,6 +70,8 @@ func UpdateFilteringMode(c *fiber.Ctx) error {
 			Message: "Failed to update filtering mode",
 		})
 	}
+
+	rules.PublishChange(context.Background(), "modes")
 
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Filtering mode updated",

@@ -15,9 +15,10 @@ import (
 // DB gorm connector
 var DB *gorm.DB
 
-func Connect() error {
-	var err error
-
+// DSN builds the PostgreSQL keyword/value connection string from config.
+// It is shared by the GORM connection and the dedicated pgx connection used
+// for LISTEN/NOTIFY rule-change signals.
+func DSN() string {
 	host := config.Cfg.Postgres.Host
 	user := config.Cfg.Postgres.User
 	password := config.Cfg.Postgres.Password
@@ -25,7 +26,13 @@ func Connect() error {
 	port := config.Cfg.Postgres.Port
 	timeZone := "UTC"
 
-	dsn := fmt.Sprintf("host=%v user=%v password=%v dbname=%v port=%v sslmode=disable client_encoding=UTF8 TimeZone=%v", host, user, password, dbname, port, timeZone)
+	return fmt.Sprintf("host=%v user=%v password=%v dbname=%v port=%v sslmode=disable client_encoding=UTF8 TimeZone=%v", host, user, password, dbname, port, timeZone)
+}
+
+func Connect() error {
+	var err error
+
+	dsn := DSN()
 
 	var logLevel logger.LogLevel
 	if config.Cfg.Env == "local" {

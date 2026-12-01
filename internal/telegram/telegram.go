@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -38,10 +39,20 @@ func Init() {
 
 // SendPlainText sends a MarkdownV2-formatted text message to the configured Telegram chats
 func SendPlainText(msg string) {
+	_ = SendPlainTextContext(context.Background(), msg)
+}
+
+// SendPlainTextContext sends a MarkdownV2-formatted text message, honouring
+// ctx cancellation/deadline. It is used by the scanner so that an alert still
+// in flight during shutdown is aborted within the shutdown budget instead of
+// blocking scanner goroutines through the full retry sequence.
+func SendPlainTextContext(ctx context.Context, msg string) error {
 	msg = cleanUTF8(msg) // Sanitize message to ensure it's valid UTF-8
 
+	var lastErr error
 	for _, chatID := range managers.Chats.All() {
 		resp, err := client.R().
+			SetContext(ctx).
 			SetQueryParams(map[string]string{
 				"chat_id":    chatID,
 				"text":       msg,
@@ -51,12 +62,20 @@ func SendPlainText(msg string) {
 			Get(baseURL + "/sendMessage")
 
 		if err != nil {
+			lastErr = err
 			logger.Log.Errorf("Failed to send Telegram message: %v", err)
-			return
+			// If the context is done (shutdown/deadline), do not keep trying
+			// the remaining chats or retrying inside resty beyond the ctx.
+			if ctx.Err() != nil {
+				return lastErr
+			}
+			continue
 		}
 
 		if resp.StatusCode() != http.StatusOK {
+			lastErr = fmt.Errorf("telegram responded with status %d: %s", resp.StatusCode(), resp.String())
 			logger.Log.Errorf("Telegram responded with status %d: %s", resp.StatusCode(), resp.String())
 		}
 	}
+	return lastErr
 }

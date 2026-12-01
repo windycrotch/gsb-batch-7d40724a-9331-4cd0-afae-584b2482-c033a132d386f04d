@@ -21,21 +21,27 @@ func Init() {
 		logger.Log.Fatalf("Failed to load logs exclusions: %v", err)
 	}
 
-	// Register table watchers (no duplicate interval)
+	// Register table watchers (no duplicate interval).
+	// Rule-table watchers reload the legacy caches AND kick the scanner's
+	// atomic snapshot store, so the poller is a fallback trigger in addition
+	// to the immediate bus/Postgres-NOTIFY signals.
 	AddWatcher("log_exclusions", []string{"updated_at", "deleted_at"}, func() {
 		if err := Logs.Reload(); err != nil {
 			logger.Log.Warnf("Failed to reload log exclusions: %v", err)
 		}
+		fireRulesChangeHook()
 	})
 	AddWatcher("modes", []string{"updated_at", "deleted_at"}, func() {
 		if err := Mode.Reload(); err != nil {
 			logger.Log.Warnf("Failed to reload mode: %v", err)
 		}
+		fireRulesChangeHook()
 	})
 	AddWatcher("containers", []string{"updated_at", "deleted_at"}, func() {
 		if err := Containers.Reload(); err != nil {
 			logger.Log.Warnf("Failed to reload container exclusions: %v", err)
 		}
+		fireRulesChangeHook()
 	})
 	AddWatcher("chats", []string{"updated_at", "deleted_at"}, func() {
 		if err := Chats.Reload(); err != nil {

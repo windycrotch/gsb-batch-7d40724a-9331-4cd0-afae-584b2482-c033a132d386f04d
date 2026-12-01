@@ -9,8 +9,11 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-// Log is the global sugared logger instance used throughout the application
-var Log *zap.SugaredLogger
+// Log is the global sugared logger instance used throughout the application.
+// It defaults to a no-op logger so package code and tests that have not
+// called Init never panic on a nil logger; Init replaces it with the
+// file/console configured logger.
+var Log *zap.SugaredLogger = zap.NewNop().Sugar()
 
 // parseLogLevel converts a string to a zapcore.Level.
 // Falls back to InfoLevel if the string is unrecognized

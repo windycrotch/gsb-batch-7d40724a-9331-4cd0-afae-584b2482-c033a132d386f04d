@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/ilyxenc/rattle/internal/config"
@@ -32,8 +33,14 @@ type Notification struct {
 
 // Notify sends a formatted notification to the configured Telegram chat
 func Notify(n Notification) {
+	_ = NotifyContext(context.Background(), n)
+}
+
+// NotifyContext sends a formatted notification while honouring ctx
+// cancellation/deadline. It returns the underlying send error (if any).
+func NotifyContext(ctx context.Context, n Notification) error {
 	msg := RenderNotification(n)
-	SendPlainText(msg)
+	return SendPlainTextContext(ctx, msg)
 }
 
 // RenderNotification formats a notification message based on its type

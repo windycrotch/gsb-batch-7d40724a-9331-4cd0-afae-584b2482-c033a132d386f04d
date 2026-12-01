@@ -103,6 +103,61 @@ docker compose -f docker-compose.light.yml up
 
 ---
 
+## 🧪 Testing
+
+The rule pipeline is covered by fast, dependency-free unit tests (fakes for
+Docker, the notification channel and the rule source; no Docker daemon or
+PostgreSQL required):
+
+```bash
+go test ./...
+go test -race ./internal/rules/ ./internal/scanner/   # concurrency-sensitive paths
+```
+
+The suites cover the three required scenarios:
+
+- **Prompt effect + baseline push** (`internal/scanner/manager_test.go`): with
+  rules unchanged, a matching log line is delivered through a notifier stub;
+  adding/removing container or log rules through the same reload kick the API
+  handlers and change signals use stops/starts scanners and changes hit
+  decisions within milliseconds.
+- **Reload failure fallback** (`internal/rules/rules_test.go`,
+  `internal/scanner/manager_test.go`): a failing reload keeps serving the last
+  complete atomic snapshot and records the error; the store never enters an
+  empty-rule state, and recovery publishes the new snapshot.
+- **Shutdown × reload concurrency** (`internal/scanner/manager_test.go`):
+  reload/event storms run while `StopAll` is called concurrently and repeatedly;
+  shutdown is idempotent, bounded, cancels every in-flight scanner and aborts
+  in-flight notifications, with no alerts after the gate closes. The
+  container-start/rule-change race is asserted to converge on the latest
+  committed snapshot.
+
+`internal/scanner/scanner_test.go` also drives the real `LogScanner` line
+pipeline against an `httptest` Docker-API stand-in (multiplexed frames and
+cancellable reconnect backoff).
+
+Optional PostgreSQL integration tests (real `DBLoader` + `LISTEN/NOTIFY`
+bridge) are excluded from the default run by the `integration` build tag:
+
+```bash
+docker run -d --name rattle-pg-it -e POSTGRES_USER=rattle \
+  -e POSTGRES_PASSWORD=rattle -e POSTGRES_DB=rattle -p 127.0.0.1:25433:5432 \
+  postgres:16-alpine
+RATTLE_TEST_PG_PORT=25433 go test -tags integration ./internal/rules/ -run TestPostgres -v
+```
+
+### How rule changes reach the scanner immediately
+
+Rule edits made through the Mini App API commit to PostgreSQL and then publish
+a signal (`pg_notify('rattle_rules_changed', ...)` across containers, plus an
+in-process bus signal). The scanner reloads one **atomic, immutable rule
+snapshot** (mode + container filters + compiled log patterns) and reconciles
+its scanner set; the 15-second table watcher remains as a fallback trigger.
+Every decision reads a single snapshot, so a container never sees a
+half-reloaded mix of rules.
+
+---
+
 ## ⚙️ Environment Variables
 
 All configuration is handled via `.env` file.
