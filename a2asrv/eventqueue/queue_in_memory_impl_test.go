@@ -279,3 +279,183 @@ func TestInMemoryQueue_BlockedWriteOnFullQueueThenDestroy(t *testing.T) {
 	}
 	<-completed
 }
+
+// TestInMemoryQueue_BlockedWriteOnFullQueueThenSubscriberClose verifies that a
+// Write blocked on a full subscriber buffer unblocks as soon as that
+// subscriber closes its queue, instead of blocking forever and stalling
+// subsequent broadcasts. The write itself succeeds: closing a different
+// connection must not fail the sender's own connection.
+func TestInMemoryQueue_BlockedWriteOnFullQueueThenSubscriberClose(t *testing.T) {
+	t.Parallel()
+
+	qm := newTestManager(t, WithQueueBufferSize(1))
+	tid := a2a.NewTaskID()
+
+	// A dedicated slow subscriber: its single-slot buffer is full and it
+	// never reads.
+	slowReader, writeQueue := mustCreateReadWriter(t, qm, tid)
+	mustWrite(t, writeQueue, newUnversioned(&a2a.Message{ID: "first"}))
+
+	completed := make(chan error, 1)
+	go func() {
+		completed <- writeQueue.Write(t.Context(), &Message{Event: &a2a.Message{ID: "blocked"}})
+	}()
+
+	select {
+	case <-completed:
+		t.Fatal("Write() should block while the subscriber buffer is full")
+	case <-time.After(20 * time.Millisecond):
+		if err := slowReader.Close(); err != nil {
+			t.Fatalf("slowReader.Close() error = %v", err)
+		}
+	}
+
+	select {
+	case err := <-completed:
+		if err != nil {
+			t.Fatalf("Write() after subscriber Close() error = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Write() did not unblock after subscriber Close()")
+	}
+}
+
+// TestInMemoryQueue_SlowSubscriberDoesNotBlockOtherSubscribers verifies that a
+// subscriber with a full buffer which gets closed does not prevent broadcasts
+// from reaching the remaining subscribers. Two dedicated readers are used so
+// that no extra unconsumed connection participates in the broadcast fan-out.
+func TestInMemoryQueue_SlowSubscriberDoesNotBlockOtherSubscribers(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	qm := newTestManager(t, WithQueueBufferSize(1))
+	tid := a2a.NewTaskID()
+
+	slowReader, err := qm.CreateReader(ctx, tid)
+	if err != nil {
+		t.Fatalf("CreateReader(slow) error = %v", err)
+	}
+	fastReader, err := qm.CreateReader(ctx, tid)
+	if err != nil {
+		t.Fatalf("CreateReader(fast) error = %v", err)
+	}
+	writeQueue, err := qm.CreateWriter(ctx, tid)
+	if err != nil {
+		t.Fatalf("CreateWriter() error = %v", err)
+	}
+
+	// Fill the slow subscriber's single-slot buffer; the fast one drains its copy.
+	first := &a2a.Message{ID: "first"}
+	mustWrite(t, writeQueue, newUnversioned(first))
+	if got, _ := mustRead(t, fastReader); !reflect.DeepEqual(got, first) {
+		t.Fatalf("fastReader got %v, want %v", got, first)
+	}
+
+	// The next broadcast cannot fit into the slow subscriber's full buffer.
+	blockedWriteDone := make(chan struct{})
+	second := &a2a.Message{ID: "second"}
+	go func() {
+		if err := writeQueue.Write(ctx, &Message{Event: second}); err != nil {
+			t.Errorf("Write() error = %v, want nil", err)
+		}
+		close(blockedWriteDone)
+	}()
+
+	select {
+	case <-blockedWriteDone:
+		t.Fatal("Write() should block while the slow subscriber buffer is full")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Closing the slow subscriber must unblock the broadcast, which then
+	// reaches the fast subscriber.
+	if err := slowReader.Close(); err != nil {
+		t.Fatalf("slowReader.Close() error = %v", err)
+	}
+
+	select {
+	case <-blockedWriteDone:
+	case <-time.After(time.Second):
+		t.Fatal("Write() stayed blocked after slow subscriber closed")
+	}
+
+	got, _ := mustRead(t, fastReader)
+	if !reflect.DeepEqual(got, second) {
+		t.Fatalf("fastReader got %v, want %v", got, second)
+	}
+
+	// A follow-up broadcast must not be affected by the abandoned subscriber.
+	third := &a2a.Message{ID: "third"}
+	mustWrite(t, writeQueue, newUnversioned(third))
+	got, _ = mustRead(t, fastReader)
+	if !reflect.DeepEqual(got, third) {
+		t.Fatalf("fastReader got %v, want %v", got, third)
+	}
+}
+
+// TestInMemoryQueue_ConnectAfterDestroyReturnsError verifies that once a
+// broker is destroyed, new connections to that broker cannot be established.
+// Note: the manager itself is allowed to create a fresh broker for a task ID
+// after destroying the previous one, so the contract is tested at broker level.
+func TestInMemoryQueue_ConnectAfterDestroyReturnsError(t *testing.T) {
+	t.Parallel()
+
+	broker := newInMemoryEventBroker(defaultQueueBufferSize)
+	if _, err := broker.connect(); err != nil {
+		t.Fatalf("connect() before destroy error = %v, want nil", err)
+	}
+
+	broker.destroy()
+
+	if _, err := broker.connect(); err == nil {
+		t.Fatal("connect() after broker destroy returned nil error, want error")
+	}
+}
+
+// TestInMemoryQueue_CloseTwiceIsSafe verifies that closing a queue more than
+// once does not panic and leaves Read failing with ErrQueueClosed.
+func TestInMemoryQueue_CloseTwiceIsSafe(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	qm := newTestManager(t)
+	tid := a2a.NewTaskID()
+
+	reader, _ := mustCreateReadWriter(t, qm, tid)
+	if err := reader.Close(); err != nil {
+		t.Fatalf("first Close() error = %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("second Close() error = %v, want nil", err)
+	}
+	if _, err := reader.Read(ctx); !errors.Is(err, ErrQueueClosed) {
+		t.Fatalf("Read() after Close() error = %v, want %v", err, ErrQueueClosed)
+	}
+}
+
+// TestInMemoryQueue_CloseAfterDestroyDoesNotBlock verifies that closing a
+// queue after its broker has been destroyed returns promptly instead of
+// blocking on the broker's (now stopped) unregister channel.
+func TestInMemoryQueue_CloseAfterDestroyDoesNotBlock(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	qm := newTestManager(t)
+	tid := a2a.NewTaskID()
+
+	reader, _ := mustCreateReadWriter(t, qm, tid)
+	if err := qm.Destroy(ctx, tid); err != nil {
+		t.Fatalf("Destroy() error = %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		_ = reader.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Close() blocked after broker destruction")
+	}
+}

@@ -285,6 +285,11 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 	handler := &executionHandler{
 		agentEvents:       execution.pipe.Reader,
 		handledEventQueue: eventBroadcast,
+		// Close the pipe only when the consumer stops on a read failure or a
+		// canceled context, so a producer still writing into a full pipe fails
+		// fast instead of leaking. A normal terminal completion is left to the
+		// producer, which closes the pipe itself.
+		onConsumerStopped: execution.pipe.Close,
 		handleEventFn: func(ctx context.Context, e a2a.Event) (*ProcessorResult, error) {
 			result, err := processor.Process(ctx, e)
 			execution.exiting.Store(err != nil || result.ExecutionResult != nil || a2aevent.IsFinal(e))

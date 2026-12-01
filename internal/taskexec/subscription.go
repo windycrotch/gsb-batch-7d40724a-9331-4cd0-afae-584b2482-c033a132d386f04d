@@ -112,8 +112,19 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 		// execution might not report the terminal event in case execution context.Context was canceled which
 		// might happen if event producer panics.
 		log.Debug(ctx, "subscription waiting for execution promise")
-		if result, err := s.execution.result.wait(ctx); err != nil || a2aevent.IsTerminal(result) {
-			yield(result, err)
+		result, err := s.execution.result.wait(ctx)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		// Only surface a terminal result here. A non-terminal end (for example
+		// input-required) is already delivered through the event stream, so
+		// yielding the stored task again would duplicate it. When the execution
+		// ended without a terminal event and the promise carries no terminal
+		// result, the stream simply ends; the handler layer answers any
+		// follow-up SubscribeToTask from the task store.
+		if a2aevent.IsTerminal(result) {
+			yield(result, nil)
 		}
 	}
 }

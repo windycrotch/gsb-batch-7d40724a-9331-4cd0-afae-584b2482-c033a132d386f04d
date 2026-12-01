@@ -36,16 +36,24 @@ type executionHandler struct {
 	handledEventQueue eventqueue.Writer
 	handleEventFn     func(context.Context, a2a.Event) (*ProcessorResult, error)
 	handleErrorFn     func(context.Context, error) (a2a.SendMessageResult, error)
+	// onConsumerStopped, if set, is invoked when the consumer can no longer
+	// read events (a read error or a canceled context). It closes the agent
+	// event pipe so a producer still writing into it fails fast instead of
+	// blocking forever on a full pipe. It is NOT invoked on a normal terminal
+	// completion, where the producer closes the pipe itself.
+	onConsumerStopped func()
 }
 
 func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageResult, error) {
 	for {
 		event, err := h.agentEvents.Read(ctx)
 		if err != nil && ctx.Err() != nil {
+			h.stopConsumer()
 			return h.handleErrorFn(ctx, fmt.Errorf("context canceled: %w", context.Cause(ctx)))
 		}
 
 		if err != nil {
+			h.stopConsumer()
 			return h.handleErrorFn(ctx, fmt.Errorf("queue read failed: %w", err))
 		}
 
@@ -79,6 +87,14 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 			// The failure cause gets delivered to execution goroutine.
 			return processResult.ExecutionResult, processResult.ExecutionFailureCause
 		}
+	}
+}
+
+// stopConsumer invokes the on-consumer-stopped hook, closing the agent event
+// pipe after an abnormal consumer stop. No-op when no hook is configured.
+func (h *executionHandler) stopConsumer() {
+	if h.onConsumerStopped != nil {
+		h.onConsumerStopped()
 	}
 }
 

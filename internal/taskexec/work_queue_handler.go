@@ -142,6 +142,7 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 	handler := &executionHandler{
 		agentEvents:       pipe.Reader,
 		handledEventQueue: queue,
+		onConsumerStopped: pipe.Close,
 		handleEventFn:     eventProcessor.Process,
 		handleErrorFn:     eventProcessor.ProcessError,
 	}
