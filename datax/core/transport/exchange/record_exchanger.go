@@ -16,6 +16,7 @@ package exchange
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/Breeze0806/go-etl/datax/core/transport/channel"
 	"github.com/Breeze0806/go-etl/datax/transform"
@@ -32,6 +33,7 @@ var (
 // RecordExchanger - A component responsible for exchanging records
 type RecordExchanger struct {
 	tran       transform.Transformer
+	mu         sync.RWMutex
 	ch         *channel.Channel
 	isShutdown bool
 }
@@ -49,13 +51,30 @@ func NewRecordExchanger(ch *channel.Channel, tran transform.Transformer) *Record
 	}
 }
 
+// ResetChannel rebinds the exchanger to a fresh channel for a new retry
+// round and clears the shutdown flag. A retry round must start from an
+// empty channel with zeroed statistics and must not observe the previous
+// round's shutdown state or residual records. It is only called after the
+// previous round's runners have fully stopped.
+func (r *RecordExchanger) ResetChannel(ch *channel.Channel) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ch = ch
+	r.isShutdown = false
+}
+
 // GetFromReader - Retrieves records from the Reader
 // An error will be reported if the exchanger is closed, the channel is empty, or a termination message is received
 func (r *RecordExchanger) GetFromReader() (newRecord element.Record, err error) {
+	r.mu.RLock()
 	if r.isShutdown {
+		r.mu.RUnlock()
 		return nil, ErrShutdown
 	}
-	record, ok := r.ch.Pop()
+	ch := r.ch
+	r.mu.RUnlock()
+
+	record, ok := ch.Pop()
 	if !ok {
 		return nil, ErrEmpty
 	}
@@ -73,6 +92,8 @@ func (r *RecordExchanger) GetFromReader() (newRecord element.Record, err error) 
 
 // Shutdown - Closes the exchanger
 func (r *RecordExchanger) Shutdown() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.isShutdown = true
 	return nil
 }
@@ -85,11 +106,15 @@ func (r *RecordExchanger) CreateRecord() (element.Record, error) {
 // SendWriter - Writes a record (recode) to the writer, potentially transforming it through a transformer
 // An error will be reported if the transformation fails or if the channel is closed
 func (r *RecordExchanger) SendWriter(record element.Record) (err error) {
+	r.mu.RLock()
 	if r.isShutdown {
+		r.mu.RUnlock()
 		return ErrShutdown
 	}
+	ch := r.ch
+	r.mu.RUnlock()
 
-	r.ch.Push(record)
+	ch.Push(record)
 
 	return
 }
@@ -101,6 +126,9 @@ func (r *RecordExchanger) Flush() error {
 
 // Terminate - Terminates the record exchange process
 func (r *RecordExchanger) Terminate() error {
-	r.ch.PushTerminate()
+	r.mu.RLock()
+	ch := r.ch
+	r.mu.RUnlock()
+	ch.PushTerminate()
 	return nil
 }

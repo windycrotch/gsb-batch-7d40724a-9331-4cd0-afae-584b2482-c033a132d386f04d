@@ -49,6 +49,15 @@ func (m *Metrics) Set(path string, value any) error {
 	return m.metricJSON.Set(path, value)
 }
 
+// Remove removes the value at the specified path. It is used to discard
+// statistics of tasks that ended in failure so that failed tasks never
+// publish success statistics.
+func (m *Metrics) Remove(path string) error {
+	m.Lock()
+	defer m.Unlock()
+	return m.metricJSON.Remove(path)
+}
+
 // Get - Gets the value at the specified path
 func (m *Metrics) Get(key string) *encoding.JSON {
 	m.RLock()

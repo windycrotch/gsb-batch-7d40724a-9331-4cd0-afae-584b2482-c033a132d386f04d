@@ -36,9 +36,9 @@ type taskExecer struct {
 	taskConf     *config.JSON // Task JSON Configuration - Configuration for a task in JSON format
 	taskID       int64        // Task ID - Unique identifier for the task
 	ctx          context.Context
-	channel      *channel.Channel // Log Channel - Channel used for logging task-related information
+	channel      *channel.Channel // Log Channel - Channel used for passing records between the runners of one round
 	writerRunner runner.Runner    // Write Runner - Component responsible for writing operations in the task
-	readerRunner runner.Runner    // Execute Runner - Component responsible for executing the main operations of the task
+	readerRunner runner.Runner    // Read Runner - Component responsible for reading operations in the task
 	wg           sync.WaitGroup
 	errors       chan error
 
@@ -46,8 +46,10 @@ type taskExecer struct {
 	key          string
 	exchanger    *exchange.RecordExchanger
 	cancalMutex  sync.Mutex         // Since the cancel function can be called by multiple threads, locking is required
-	cancel       context.CancelFunc // Cancel Function - Function used to cancel the task's execution
-	attemptCount *atomic.Int32      // Execution Count - Number of times the task has been executed
+	roundCtx     context.Context    // Context of the current execution round
+	cancel       context.CancelFunc // Cancel Function - Function used to cancel the current round's execution
+	channelMu    sync.RWMutex       // Guards the channel pointer published by prepareRound to Stats
+	attemptCount *atomic.Int32      // Execution Count - Number of rounds the task has been executed
 }
 
 // newTaskExecer - Creates a new task executor based on the context (ctx), task configuration (taskConf), prefix key (prefixKey),
@@ -118,12 +120,50 @@ func newTaskExecer(ctx context.Context, taskConf *config.JSON,
 	return
 }
 
+// prepareRound allocates a completely isolated execution epoch for one round:
+// a cancellable round context (derived from the task group context), a fresh
+// record channel with zeroed statistics and a fresh runner-result channel.
+// The shared exchanger is rebound to the new channel and its shutdown flag is
+// cleared. Consequently a retry round can never consume records or inherit
+// statistics increments left by the previous round. The previous round must
+// have been stopped and shut down before prepareRound is called again.
+func (t *taskExecer) prepareRound() {
+	roundCtx, cancel := context.WithCancel(t.ctx)
+
+	t.cancalMutex.Lock()
+	if t.cancel != nil {
+		// Make sure a stale round cancellation cannot leave resources
+		// running; Shutdown normally already invoked it.
+		t.cancel()
+	}
+	t.roundCtx = roundCtx
+	t.cancel = cancel
+	t.cancalMutex.Unlock()
+
+	t.errors = make(chan error, 2)
+
+	ch := channel.NewChannel(roundCtx, t.taskConf)
+	t.channelMu.Lock()
+	t.channel = ch
+	t.channelMu.Unlock()
+
+	t.exchanger.ResetChannel(ch)
+}
+
+// roundContext returns the context for the current round, creating one if
+// Start is invoked directly without a preceding Do/prepareRound.
+func (t *taskExecer) roundContext() context.Context {
+	t.cancalMutex.Lock()
+	defer t.cancalMutex.Unlock()
+	if t.roundCtx == nil {
+		t.roundCtx, t.cancel = context.WithCancel(t.ctx)
+	}
+	return t.roundCtx
+}
+
 // Start - Executes the read runner and write runner in separate goroutines
 func (t *taskExecer) Start() {
-	var ctx context.Context
-	t.cancalMutex.Lock()
-	ctx, t.cancel = context.WithCancel(t.ctx)
-	t.cancalMutex.Unlock()
+	ctx := t.roundContext()
 
 	log.Debugf("taskExecer %v start to run writer", t.key)
 	t.wg.Add(1)
@@ -163,13 +203,26 @@ func (t *taskExecer) AttemptCount() int32 {
 	return t.attemptCount.Load()
 }
 
-// Do - The execution function for the task
+// Do - The execution function for exactly one round of the task.
+// It returns as soon as either runner fails (so the container can shut the
+// round down and cancel the other runner) or both runners report success.
+// The attempt counter is incremented once per round.
 func (t *taskExecer) Do() (err error) {
+	// If the task group context is already canceled, never start another
+	// round: this closes the race between a retry wait completing and the
+	// group being canceled.
+	if err = t.ctx.Err(); err != nil {
+		log.Debugf("taskExecer %v do skipped, context already canceled: %v", t.key, err)
+		return err
+	}
 	log.Debugf("taskExecer %v start to do", t.key)
 	defer func() {
 		t.attemptCount.Inc()
 		log.Debugf("taskExecer %v end to do", t.key)
 	}()
+
+	// Fresh channel/exchanger/result epoch for this round.
+	t.prepareRound()
 	// Execute Read-Write Runner - Executes the runner responsible for both reading and writing operations
 	t.Start()
 	log.Debugf("taskExecer %v do wait runner stop", t.key)
@@ -185,6 +238,8 @@ func (t *taskExecer) Do() (err error) {
 				return nil
 			}
 		case <-t.ctx.Done():
+			// The task group was canceled while the round was running.
+			return t.ctx.Err()
 		}
 	}
 }
@@ -203,46 +258,34 @@ func (t *taskExecer) WriterSuportFailOverport() bool {
 	return task.SupportFailOver()
 }
 
-// Shutdown - Stops the writer through cancellation and closes both the reader and writer
+// Shutdown terminates the current round and guarantees that both the reader
+// and writer runners are closed. It cancels the round context (which also
+// unblocks records blocked on the round-bound channel), waits for the runner
+// goroutines to exit, and then invokes Shutdown on both runners. It is safe
+// to call after a round has finished and may be invoked more than once.
 func (t *taskExecer) Shutdown() {
 	log.Debugf("taskExecer %v starts to shutdown", t.key)
 	defer log.Debugf("taskExecer %v ends to shutdown", t.key)
-	t.wg.Add(1)
-	go func() {
-		t.wg.Done()
-		for {
-			var rerr error
-			_, rerr = t.exchanger.GetFromReader()
-			if rerr != nil && rerr != exchange.ErrEmpty {
-				return
-			}
-		}
-	}()
 
 	t.cancalMutex.Lock()
-	if t.cancel != nil {
-		t.cancel()
-	}
+	cancel := t.cancel
 	t.cancalMutex.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	log.Debugf("taskExecer %v shutdown wait runner stop", t.key)
 	t.wg.Wait()
 
 	log.Debugf("taskExecer %v shutdown reader", t.key)
-
-Loop:
-	for {
-		select {
-		case <-t.errors:
-		default:
-			break Loop
-		}
+	if err := t.readerRunner.Shutdown(); err != nil {
+		log.Errorf("taskExecer %v reader runner shutdown fail, err: %v", t.key, err)
 	}
 
-	t.readerRunner.Shutdown()
-
 	log.Debugf("taskExecer %v shutdown writer", t.key)
-	t.writerRunner.Shutdown()
+	if err := t.writerRunner.Shutdown(); err != nil {
+		log.Errorf("taskExecer %v writer runner shutdown fail, err: %v", t.key, err)
+	}
 }
 
 // Stats - Information or metrics related to the task's execution
@@ -253,8 +296,11 @@ type Stats struct {
 
 // Get Stats - Retrieves the statistical information related to the task's execution
 func (t *taskExecer) Stats() Stats {
+	t.channelMu.RLock()
+	ch := t.channel
+	t.channelMu.RUnlock()
 	return Stats{
 		TaskID:  t.taskID,
-		Channel: t.channel.StatsJSON(),
+		Channel: ch.StatsJSON(),
 	}
 }

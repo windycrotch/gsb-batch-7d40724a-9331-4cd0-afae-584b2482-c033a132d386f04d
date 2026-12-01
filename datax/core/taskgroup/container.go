@@ -151,6 +151,11 @@ QueueLoop:
 				}
 				continue
 			}
+			// Never start another round once the group context is canceled.
+			if c.ctx.Err() != nil {
+				c.tasks.removeRun(te)
+				break QueueLoop
+			}
 			if err = c.startTaskExecer(te); err != nil {
 				return
 			}
@@ -162,12 +167,15 @@ QueueLoop:
 		}
 	}
 	log.Infof("datax job(%v) taskgruop(%v) wait tasks end", c.jobID, c.taskGroupID)
-	// Wait for all tasks to complete.
+	// Wait for all task watchers to complete.
 	c.wg.Wait()
+	// Cancellation always takes priority over task errors.
 	if c.ctx.Err() != nil {
 		return c.ctx.Err()
 	}
 
+	// Each task is recorded exactly once in tasks and te.Err holds the final
+	// error of its last round, so every task error enters the summary once.
 	b := &strings.Builder{}
 	for _, t := range tasks {
 		if t.Err != nil {
@@ -183,7 +191,9 @@ QueueLoop:
 	return nil
 }
 
-// startTaskExecer initiates a task.
+// startTaskExecer initiates one execution round watcher for a task. A task is
+// re-dispatched through the pending queue for every retry round, and each
+// watcher owns exactly one round result.
 func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 	log.Debugf("datax job(%v) taskgruop(%v) task(%v) push", c.jobID, c.taskGroupID, te.Key())
 	c.wg.Add(1)
@@ -196,46 +206,104 @@ func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 		c.wg.Done()
 		return err
 	}
-	go func(te *taskExecer) {
-		log.Debugf("datax job(%v) taskgruop(%v) task(%v) start", c.jobID, c.taskGroupID, te.Key())
-		defer func() {
-			log.Debugf("datax job(%v) taskgruop(%v) task(%v) end", c.jobID, c.taskGroupID, te.Key())
-			c.wg.Done()
-		}()
-		statsTimer := time.NewTicker(c.reportInterval)
-		defer statsTimer.Stop()
-		for {
-			select {
-			case te.Err = <-errChan:
-				// If a task fails and the number of retries does not exceed the maximum retry limit, and the task supports failure retries, then decide whether to retry the task.
-				if te.Err != nil && te.WriterSuportFailOverport() && te.AttemptCount() <= c.retryMaxCount {
-					log.Debugf("datax job(%v) taskgruop(%v) task(%v) shutdown and retry. attemptCount: %v err: %v",
-						c.jobID, c.taskGroupID, te.Key(), te.AttemptCount(), te.Err)
-					// Close a task.
-					te.Shutdown()
-					timer := time.NewTimer(c.retryInterval)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-					case <-c.ctx.Done():
-						return
-					}
-					// Move a task from the running queue back to the pending execution queue.
-					c.tasks.removeRunAndPushRemain(te)
-				} else {
-					// Remove a task from the task scheduler.
-					c.tasks.removeRun(te)
-					c.setStats(te)
-				}
-				return
-			case <-c.ctx.Done():
-				return
-			case <-statsTimer.C:
-				c.setStats(te)
-			}
-		}
-	}(te)
+	go c.watchTaskRound(te, errChan)
 	return
+}
+
+// watchTaskRound waits for a single round's result and decides whether the
+// task terminates or is re-queued for a clean retry round.
+func (c *Container) watchTaskRound(te *taskExecer, errChan <-chan error) {
+	log.Debugf("datax job(%v) taskgruop(%v) task(%v) start", c.jobID, c.taskGroupID, te.Key())
+	defer func() {
+		log.Debugf("datax job(%v) taskgruop(%v) task(%v) end", c.jobID, c.taskGroupID, te.Key())
+		c.wg.Done()
+	}()
+	statsTimer := time.NewTicker(c.reportInterval)
+	defer statsTimer.Stop()
+	for {
+		select {
+		case roundErr := <-errChan:
+			te.Err = roundErr
+
+			// Cancellation wins over any task error: tear the round down
+			// and leave the task out of the pending queue.
+			if c.ctx.Err() != nil {
+				te.Shutdown()
+				c.tasks.removeRun(te)
+				return
+			}
+
+			if roundErr == nil {
+				// Successful completion: close both runners of this round and
+				// keep the statistics of the successful round in metrics.
+				te.Shutdown()
+				c.tasks.removeRun(te)
+				c.setStats(te)
+				return
+			}
+
+			// Retry only when the writer declares failover support and the
+			// configured maximum retry count has not been exceeded.
+			if te.WriterSuportFailOverport() && te.AttemptCount() <= c.retryMaxCount {
+				log.Debugf("datax job(%v) taskgruop(%v) task(%v) shutdown and retry. attemptCount: %v err: %v",
+					c.jobID, c.taskGroupID, te.Key(), te.AttemptCount(), roundErr)
+				// Completely close the previous round before the next one:
+				// cancel its context, wait for both runners to stop and shut
+				// both runners down. The next Do builds a fresh channel,
+				// exchanger epoch and statistics, so no residual record or
+				// counter can leak into the retry round.
+				te.Shutdown()
+
+				// Wait the configured retry interval, returning immediately
+				// when the group context is canceled.
+				if !c.waitRetryInterval() {
+					c.tasks.removeRun(te)
+					return
+				}
+				// Re-check cancellation after the timer wins the select so a
+				// cancel racing the interval expiry never re-queues the task.
+				if c.ctx.Err() != nil {
+					c.tasks.removeRun(te)
+					return
+				}
+				// Move the task from the running queue back to the pending
+				// queue; the Start management loop dispatches the next clean
+				// round through startTaskExecer.
+				c.tasks.removeRunAndPushRemain(te)
+				return
+			}
+
+			// Terminal failure: failover unsupported or retry budget exhausted.
+			// Close the round and remove any statistics entry so a failed
+			// task never publishes success statistics.
+			te.Shutdown()
+			c.tasks.removeRun(te)
+			c.removeStats(te)
+			return
+		case <-c.ctx.Done():
+			// The group was canceled while the round was still running.
+			// Guarantee both runners are closed and do not re-queue.
+			te.Shutdown()
+			c.tasks.removeRun(te)
+			return
+		case <-statsTimer.C:
+			c.setStats(te)
+		}
+	}
+}
+
+// waitRetryInterval waits for the configured retry interval. It returns
+// true when the interval elapses and false when the task group context is
+// canceled first.
+func (c *Container) waitRetryInterval() bool {
+	timer := time.NewTimer(c.retryInterval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-c.ctx.Done():
+		return false
+	}
 }
 
 func (c *Container) setStats(te *taskExecer) {
@@ -243,4 +311,9 @@ func (c *Container) setStats(te *taskExecer) {
 	stats := te.Stats()
 
 	c.Metrics().Set(key, stats)
+}
+
+func (c *Container) removeStats(te *taskExecer) {
+	key := "metrics." + element.FormatInt64(te.taskID)
+	c.Metrics().Remove(key)
 }
