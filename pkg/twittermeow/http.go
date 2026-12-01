@@ -20,6 +20,10 @@ import (
 
 var MaxHTTPRetries = 5
 
+// HTTPRetryBaseDelay is the base backoff used between automatic retries. The
+// wait is multiplied by the attempt number. Tests lower it to keep runs fast.
+var HTTPRetryBaseDelay = 3 * time.Second
+
 var (
 	ErrRedirectAttempted   = errors.New("redirect attempted")
 	ErrRequestCreateFailed = errors.New("failed to create request")
@@ -71,6 +75,11 @@ func (c *Client) MakeRequestFull(ctx context.Context, params MakeRequestParams) 
 	var attempts int
 	for {
 		attempts++
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The connection was closed or the caller cancelled: stop before
+			// spending another attempt (or sleeping through a backoff).
+			return nil, nil, ctxErr
+		}
 		start := time.Now()
 		resp, respDat, err := c.makeRequestDirect(ctx, params)
 		dur := time.Since(start)
@@ -104,24 +113,45 @@ func (c *Client) MakeRequestFull(ctx context.Context, params MakeRequestParams) 
 				Dur("duration", dur).
 				Msg("Redirect attempted")
 			return resp, nil, err
-		} else if attempts > MaxHTTPRetries {
-			log.Err(err).
-				Dur("duration", dur).
-				Msg("Request failed, giving up")
-			return nil, nil, fmt.Errorf("%w: %w", ErrMaxRetriesReached, err)
-		} else if ctx.Err() != nil {
-			return resp, nil, ctx.Err()
+		} else if ctxErr := ctx.Err(); ctxErr != nil {
+			// Cancellation wins over retry-exhaustion reporting: the caller
+			// asked to stop, so it must observe a cancellation error rather
+			// than a wrapped "max retries reached" one.
+			return resp, nil, ctxErr
 		} else if !canRetryRequest(params, err) {
 			log.Err(err).
 				Dur("duration", dur).
 				Msg("Request failed after it may have reached the server, not retrying")
 			return nil, respDat, err
+		} else if attempts > MaxHTTPRetries {
+			log.Err(err).
+				Dur("duration", dur).
+				Msg("Request failed, giving up")
+			return nil, nil, fmt.Errorf("%w: %w", ErrMaxRetriesReached, err)
 		}
 		log.Err(err).
 			Dur("duration", dur).
 			Str("response_body", string(respDat)).
 			Msg("Request failed, retrying")
-		time.Sleep(time.Duration(attempts) * 3 * time.Second)
+		if !sleepWithContext(ctx, time.Duration(attempts)*HTTPRetryBaseDelay) {
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+// sleepWithContext waits for the given duration or until the context is
+// cancelled, returning false when the wait was interrupted.
+func sleepWithContext(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -130,6 +160,9 @@ func canRetryRequest(params MakeRequestParams, err error) bool {
 	case "", http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
+	// A non-idempotent request may only be retried when the transport proves it
+	// never reached the server. Otherwise a resend could duplicate a side effect
+	// (e.g. an XChat message) that already landed before the connection failed.
 	return params.Idempotent || errors.Is(err, errRequestNotSent)
 }
 

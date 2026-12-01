@@ -555,41 +555,105 @@ func (c *Client) sendMessageMutation(ctx context.Context, pl *payload.SendMessag
 	return &resp, nil
 }
 
+// sendBuiltMessageAttempt builds the message with the key manager's current
+// conversation key and submits it once. It returns the key version that was
+// actually embedded in the submitted payload so callers can reason about
+// stale-version failures without re-reading global state.
+func (c *Client) sendBuiltMessageAttempt(
+	ctx context.Context,
+	builder *crypto.MessageBuilder,
+	conversationID, messageID string,
+) (*response.SendMessageMutationResponse, string, error) {
+	encodedMCE, encodedSig, usedKeyVersion, err := builder.BuildForSendVersioned(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("build message event: %w", err)
+	}
+	var sigPtr *string
+	if encodedSig != "" {
+		sigPtr = &encodedSig
+	}
+	resp, err := c.sendMessageMutation(ctx, payload.NewSendMessageMutationPayload(payload.SendMessageMutationVariables{
+		ConversationID:               conversationID,
+		MessageID:                    messageID,
+		EncodedMessageCreateEvent:    encodedMCE,
+		EncodedMessageEventSignature: sigPtr,
+	}))
+	return resp, usedKeyVersion, err
+}
+
+// sendBuiltMessage sends a built message, retrying exactly once with a freshly
+// refreshed conversation key when the server rejects the key version as stale.
+//
+// The retry boundary is deliberately narrow:
+//   - only a NonLatestCkeyVersion failure from an encrypted, key-store-backed
+//     builder may trigger a refresh;
+//   - a refresh failure or an unchanged key version terminates the send and
+//     preserves the original server rejection;
+//   - at most one refresh/resend pair is performed per send.
+//
+// All version bookkeeping is local to this call so concurrent sends for the
+// same conversation never share or overwrite each other's version or error.
 func (c *Client) sendBuiltMessage(ctx context.Context, builder *crypto.MessageBuilder, conversationID, messageID string) (*response.SendMessageMutationResponse, error) {
-	for attempt := 0; ; attempt++ {
-		keyVersion := c.latestConversationKeyVersion(ctx, conversationID)
-		encodedMCE, encodedSig, err := builder.BuildForSend(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("build message event: %w", err)
+	resp, usedKeyVersion, err := c.sendBuiltMessageAttempt(ctx, builder, conversationID, messageID)
+	if err == nil {
+		return resp, nil
+	}
+
+	var failure XChatSendFailure
+	if !builder.EncryptsWithStore() || !errors.As(err, &failure) || failure.Type != payload.FailureTypeNonLatestCkeyVersion {
+		return resp, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return resp, ctxErr
+	}
+
+	if refreshErr := c.RefreshConversationKeys(ctx, conversationID); refreshErr != nil {
+		c.Logger.Warn().
+			Err(refreshErr).
+			Str("conversation_id", conversationID).
+			Str("message_id", messageID).
+			Str("failed_key_version", usedKeyVersion).
+			Msg("Failed to refresh conversation keys after stale key send failure, abandoning resend")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return resp, ctxErr
 		}
-		var sigPtr *string
-		if encodedSig != "" {
-			sigPtr = &encodedSig
-		}
-		resp, err := c.sendMessageMutation(ctx, payload.NewSendMessageMutationPayload(payload.SendMessageMutationVariables{
-			ConversationID:               conversationID,
-			MessageID:                    messageID,
-			EncodedMessageCreateEvent:    encodedMCE,
-			EncodedMessageEventSignature: sigPtr,
-		}))
-		var failure XChatSendFailure
-		if attempt > 0 || !errors.As(err, &failure) || failure.Type != payload.FailureTypeNonLatestCkeyVersion {
-			return resp, err
-		}
-		if refreshErr := c.RefreshConversationKeys(ctx, conversationID); refreshErr != nil {
-			c.Logger.Warn().Err(refreshErr).Str("conversation_id", conversationID).Msg("Failed to refresh conversation keys after stale key send failure")
-		}
-		newKeyVersion := c.latestConversationKeyVersion(ctx, conversationID)
-		if newKeyVersion == "" || newKeyVersion == keyVersion {
-			return nil, err
-		}
+		// Preserve the server's original rejection so the caller can still
+		// classify the failure and decide whether the message was delivered.
+		return resp, err
+	}
+
+	newKeyVersion := c.latestConversationKeyVersion(ctx, conversationID)
+	if newKeyVersion == "" || newKeyVersion == usedKeyVersion {
 		c.Logger.Debug().
 			Str("conversation_id", conversationID).
 			Str("message_id", messageID).
-			Str("old_key_version", keyVersion).
-			Str("new_key_version", newKeyVersion).
-			Msg("Resending message with newer conversation key")
+			Str("key_version", usedKeyVersion).
+			Msg("Conversation key version unchanged after refresh, abandoning resend")
+		return resp, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return resp, ctxErr
+	}
+
+	c.Logger.Debug().
+		Str("conversation_id", conversationID).
+		Str("message_id", messageID).
+		Str("old_key_version", usedKeyVersion).
+		Str("new_key_version", newKeyVersion).
+		Msg("Resending message with newer conversation key")
+
+	resendResp, resendVersion, resendErr := c.sendBuiltMessageAttempt(ctx, builder, conversationID, messageID)
+	if resendErr != nil {
+		c.Logger.Warn().
+			Err(resendErr).
+			Str("conversation_id", conversationID).
+			Str("message_id", messageID).
+			Str("old_key_version", usedKeyVersion).
+			Str("resend_key_version", resendVersion).
+			Msg("Resend with refreshed conversation key failed")
+		return resendResp, resendErr
+	}
+	return resendResp, nil
 }
 
 func (c *Client) latestConversationKeyVersion(ctx context.Context, conversationID string) string {

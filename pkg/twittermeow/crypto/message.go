@@ -367,6 +367,13 @@ func NewMessageBuilder(km *KeyManager, ownUserID string) *MessageBuilder {
 	}
 }
 
+// EncryptsWithStore reports whether Build resolves the conversation key from
+// the key manager at build time. Builders using an explicit per-call key or
+// fall back to plaintext are not affected by stale-key refresh logic.
+func (b *MessageBuilder) EncryptsWithStore() bool {
+	return b.km != nil && b.conversationKey == nil
+}
+
 // SetMessageID sets the message ID (required).
 func (b *MessageBuilder) SetMessageID(id string) *MessageBuilder {
 	b.messageID = id
@@ -663,27 +670,40 @@ func EncodeMessageEventDetail(detail *payload.MessageEventDetail) (string, error
 // BuildForSend builds the encoded payloads needed for SendMessageMutation.
 // Returns: encodedMessageCreateEvent, encodedSignature, error
 func (b *MessageBuilder) BuildForSend(ctx context.Context) (string, string, error) {
+	encodedMCE, encodedSig, _, err := b.BuildForSendVersioned(ctx)
+	return encodedMCE, encodedSig, err
+}
+
+// BuildForSendVersioned is like BuildForSend but also returns the conversation
+// key version embedded in the built message event. The returned version is the
+// one the encoded payload was actually encrypted with (empty for plaintext).
+func (b *MessageBuilder) BuildForSendVersioned(ctx context.Context) (string, string, string, error) {
 	event, err := b.Build(ctx)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	if event.Detail == nil || event.Detail.MessageCreateEvent == nil {
-		return "", "", fmt.Errorf("no message create event in built message")
+		return "", "", "", fmt.Errorf("no message create event in built message")
 	}
 
 	encodedMCE, err := EncodeMessageCreateEvent(event.Detail.MessageCreateEvent)
 	if err != nil {
-		return "", "", fmt.Errorf("encode message create event: %w", err)
+		return "", "", "", fmt.Errorf("encode message create event: %w", err)
+	}
+
+	keyVersion := ""
+	if event.Detail.MessageCreateEvent.ConversationKeyVersion != nil {
+		keyVersion = *event.Detail.MessageCreateEvent.ConversationKeyVersion
 	}
 
 	encodedSig := ""
 	if event.MessageEventSignature != nil {
 		encodedSig, err = EncodeMessageEventSignature(event.MessageEventSignature)
 		if err != nil {
-			return "", "", fmt.Errorf("encode signature: %w", err)
+			return "", "", "", fmt.Errorf("encode signature: %w", err)
 		}
 	}
 
-	return encodedMCE, encodedSig, nil
+	return encodedMCE, encodedSig, keyVersion, nil
 }
