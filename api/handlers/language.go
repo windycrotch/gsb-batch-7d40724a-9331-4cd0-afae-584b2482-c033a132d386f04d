@@ -43,6 +43,15 @@ var (
 // @Failure 500 {object} models.ErrorResponse "Internal server error occurred while fetching languages"
 // @Router /api/v1/languages [get]
 func GetAvailableLanguages(c *gin.Context) {
+	// When a consistent release snapshot is active, every read surface is
+	// served from the same immutable snapshot so the language list can never
+	// disagree with data, version, statistics or pack availability.
+	if snap, releaseLease := acquireSnapshot(); snap != nil {
+		defer releaseLease()
+		HandleSuccess(c, snapshotLanguageInfo(snap))
+		return
+	}
+
 	languages, err := getAvailableLanguages()
 	if err != nil {
 		log.Printf("Error fetching available languages: %v", err)
@@ -86,6 +95,14 @@ func GetAvailableLanguages(c *gin.Context) {
 // @Router /api/v1/data/{lang} [get]
 func GetLanguageData(c *gin.Context) {
 	lang := c.Param("lang")
+
+	// Snapshot-backed releases use case-insensitive canonical codes and
+	// return 404 for unpublished languages.
+	if snap, releaseLease := acquireSnapshot(); snap != nil {
+		defer releaseLease()
+		serveSnapshotLanguageData(c, snap, lang)
+		return
+	}
 
 	// Validate language code.
 	if !validators.IsValidLanguageCode(lang) {
@@ -174,6 +191,14 @@ func GetLanguageData(c *gin.Context) {
 // @Router /api/v1/data-version/{lang} [get]
 func GetLanguageVersion(c *gin.Context) {
 	lang := c.Param("lang")
+
+	// Snapshot-backed releases serve version maps from the same snapshot
+	// as the language list and data endpoints.
+	if snap, releaseLease := acquireSnapshot(); snap != nil {
+		defer releaseLease()
+		serveSnapshotLanguageVersion(c, snap, lang)
+		return
+	}
 
 	// Validate language code.
 	if !validators.IsValidLanguageCode(lang) {

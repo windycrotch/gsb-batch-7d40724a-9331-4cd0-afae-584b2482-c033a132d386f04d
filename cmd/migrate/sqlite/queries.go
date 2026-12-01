@@ -35,13 +35,15 @@ func ProcessSQLiteFiles(mariaDB *sql.DB) error {
 
 	for _, file := range files {
 		wg.Add(1)
-		go func(filepath string) {
+		go func(filePath string) {
 			defer wg.Done()
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
 
-			if err := processSQLiteFile(filepath, mariaDB); err != nil {
-				errChan <- fmt.Errorf("error processing %s: %v", filepath, err)
+			if err := processSQLiteFile(filePath, mariaDB); err != nil {
+				// Use slash-separated paths in error messages so the output is
+				// stable across operating systems.
+				errChan <- fmt.Errorf("error processing %s: %v", filepath.ToSlash(filePath), err)
 			}
 		}(file)
 	}

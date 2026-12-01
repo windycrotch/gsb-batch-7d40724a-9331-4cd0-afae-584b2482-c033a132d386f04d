@@ -35,6 +35,14 @@ var (
 func GetLanguageStats(c *gin.Context) {
 	codesParam := c.Query("codes")
 
+	// Snapshot-backed releases report statistics for exactly the published
+	// language set, with canonical codes matching /languages.
+	if snap, releaseLease := acquireSnapshot(); snap != nil {
+		defer releaseLease()
+		serveSnapshotLanguageStats(c, snap, codesParam)
+		return
+	}
+
 	if codesParam == "" {
 		allStats, err := getAllLanguageStats()
 		if err != nil {

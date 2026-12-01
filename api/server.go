@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/scribe-org/scribe-server/api/handlers"
 	"github.com/scribe-org/scribe-server/api/validators"
 	"github.com/scribe-org/scribe-server/database"
 	"github.com/spf13/viper"
@@ -150,6 +151,45 @@ func setupStaticFiles(r *gin.Engine) {
 		if slices.Contains(strings.Split(path, "/"), "..") {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid path"})
 			return
+		}
+
+		// When a consistent release snapshot is active, the pack list and
+		// SQLite downloads are served from the immutable snapshot generation
+		// so they always match the language list, data, version and stats.
+		// The read lease pins the generation files for the duration of the
+		// request, so a concurrent publication's old-generation cleanup
+		// cannot remove a pack while it is being downloaded. The headers and
+		// status semantics below mirror the disk path exactly.
+		if snap, releaseLease := handlers.SnapshotAcquirer(); snap != nil {
+			defer releaseLease()
+
+			if path == "/sqlite/list" {
+				c.JSON(http.StatusOK, snap.PackNames())
+				return
+			}
+
+			if strings.HasPrefix(path, "/sqlite/") && strings.HasSuffix(path, ".sqlite") {
+				filename := strings.TrimPrefix(path, "/sqlite/")
+				// Prevent directory traversal and subdirectory access.
+				if strings.Contains(filename, "..") || strings.Contains(filename, "/") || strings.Contains(filename, `\`) {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid filename"})
+					return
+				}
+
+				pack, ok := snap.PackByFileName(filename)
+				if !ok {
+					c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
+					return
+				}
+
+				// Set headers to force download, preserving the existing semantics.
+				c.Header("Content-Description", "File Transfer")
+				c.Header("Content-Transfer-Encoding", "binary")
+				c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", pack.FileName))
+				c.Header("Content-Type", "application/x-sqlite3")
+				c.File(pack.Path())
+				return
+			}
 		}
 
 		if path == "/sqlite/list" {

@@ -10,6 +10,22 @@ Scribe tries to follow [semantic versioning](https://semver.org/), a MAJOR.MINOR
 
 Emojis for the following are chosen based on [gitmoji](https://gitmoji.dev/).
 
+## Unreleased
+
+### ✨ Features
+
+- Language releases are now published as atomic, observable consistent snapshots via the new `internal/release` package. A release stages the language list metadata, full language data, version maps, statistics and SQLite packs into a private generation directory and swaps an immutable snapshot pointer in a single linearisation point.
+  - `/api/v1/languages`, `/api/v1/data/:lang`, `/api/v1/data-version/:lang`, `/api/v1/language-stats` and `/packs/sqlite/list` plus the `.sqlite` downloads all read from the same active snapshot, so after a publication they reflect the same languages and version; during publication the previous complete snapshot stays available.
+  - Failed or cancelled publications roll back staging and keep the previous snapshot; old generations and temporary files are cleaned up after a successful switch, and republishing the same version with identical content is idempotent with no duplicate list or pack entries.
+  - Language codes are matched case-insensitively across the list, data, version, statistics and pack file names (the canonical code is the lower-case ISO 639-1 code, e.g. `ENLanguageData.sqlite` corresponds to `en`), and requests for unpublished languages return `404` from the data and statistics endpoints instead of `500` or empty objects.
+  - Read leases pin snapshot pack files for the duration of a request so concurrent reads and publications never observe a half-switched or partially cleaned release; existing routes, response fields and download headers are unchanged, and the live database/disk paths remain as the fallback when no snapshot is active.
+  - Tests cover successful publication convergence across all five surfaces, failure rollback over HTTP and at the store level, cancellation, concurrent publish/read under the race detector, idempotent repeated publication, case-insensitive code correspondence and unpublished-language `404`s using local temporary directories and real SQLite sample packs.
+
+### 🐞 Bug Fixes
+
+- The SQLite-to-MariaDB migration now emits slash-separated paths in aggregated error messages so test assertions and logs are stable on Windows.
+- The contracts loading test no longer fails on Windows hosts where creating symlinks requires elevated privileges or Developer Mode.
+
 ## Scribe-Server 1.0.0
 
 ### 🚀 Deployment
