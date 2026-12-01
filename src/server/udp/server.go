@@ -54,6 +54,10 @@ type Server struct {
 	/* Stop channel */
 	stop chan bool
 
+	/* Lifecycle flags */
+	started  uint32
+	stopOnce sync.Once
+
 	/* ----- modules ----- */
 
 	/* Access module checks if client is allowed to connect */
@@ -159,6 +163,10 @@ func (this *Server) Cfg() config.Server {
  */
 func (this *Server) Start() error {
 
+	if !atomic.CompareAndSwapUint32(&this.started, 0, 1) {
+		return nil
+	}
+
 	// Start listening
 	if err := this.listen(); err != nil {
 		return fmt.Errorf("Could not start listening UDP: %v", err)
@@ -185,8 +193,8 @@ func (this *Server) Start() error {
 
 				this.serverConn.Close()
 
-				this.scheduler.StatsHandler.Stop()
 				this.scheduler.Stop()
+				this.scheduler.StatsHandler.Stop()
 
 				this.mu.Lock()
 				for k, s := range this.sessions {
@@ -296,7 +304,7 @@ func (this *Server) cleanup() {
 
 	}
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+	this.scheduler.StatsHandler.ReportConnections(uint(len(this.sessions)))
 }
 
 /**
@@ -323,19 +331,22 @@ func (this *Server) electAndConnect(pool *connPool, clientAddr *net.UDPAddr) (ne
 
 	addr, err := net.ResolveUDPAddr("udp", addrStr)
 	if err != nil {
+		// No connection will be tracked on this backend, release the
+		// election reservation instead of leaving it dangling.
+		this.scheduler.CancelElection(*backend)
 		return nil, nil, fmt.Errorf("Could not resolve udp address %s: %v", addrStr, err)
 	}
 
 	if this.cfg.Udp.Transparent {
 		conn, err = udpfacade.DialUDPFrom(clientAddr, addr)
-		if err != nil {
-			return nil, nil, fmt.Errorf("Could not dial UDP addr %v from %v: %v", addr, clientAddr, err)
-		}
 	} else {
 		conn, err = net.DialUDP("udp", nil, addr)
-		if err != nil {
-			return nil, nil, fmt.Errorf("Could not dial UDP addr %v: %v", addr, err)
-		}
+	}
+
+	if err != nil {
+		// Dial failed: the elected backend gets no tracked connection.
+		this.scheduler.CancelElection(*backend)
+		return nil, nil, fmt.Errorf("Could not dial UDP addr %v from %v: %v", addr, clientAddr, err)
 	}
 
 	pool.put(addrStr, conn)
@@ -376,7 +387,7 @@ func (this *Server) getOrCreateSession(cfg session.Config, clientAddr *net.UDPAd
 
 	this.sessions[key] = s
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+	this.scheduler.StatsHandler.ReportConnections(uint(len(this.sessions)))
 
 	return s, nil
 }
@@ -410,6 +421,13 @@ func (this *Server) fireAndForget(pool *connPool, clientAddr *net.UDPAddr, buf [
 		return fmt.Errorf("Could not elect or connect to backend: %v", err)
 	}
 
+	/*
+	 * Single-packet mode keeps no tracked connection on the backend: release
+	 * the election reservation as soon as the packet has been handled, so it
+	 * neither leaks nor blocks backend removal from discovery.
+	 */
+	defer this.scheduler.CancelElection(*backend)
+
 	n, err := conn.Write(buf)
 	if err != nil {
 		return fmt.Errorf("Could not write data to %v: %v", clientAddr, err)
@@ -429,5 +447,10 @@ func (this *Server) fireAndForget(pool *connPool, clientAddr *net.UDPAddr, buf [
  * Stop, dropping all connections
  */
 func (this *Server) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		if atomic.LoadUint32(&this.started) == 0 {
+			return
+		}
+		close(this.stop)
+	})
 }

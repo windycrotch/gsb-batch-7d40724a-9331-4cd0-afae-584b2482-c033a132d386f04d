@@ -7,6 +7,7 @@ package counters
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -38,6 +39,12 @@ type BackendsBandwidthCounter struct {
 
 	/* Stop channel */
 	stop chan bool
+
+	/* Closed when the counter goroutine has stopped */
+	Done chan struct{}
+
+	/* Makes Stop safe to call multiple times and non-blocking */
+	stopOnce sync.Once
 }
 
 /**
@@ -50,6 +57,7 @@ func NewBackendsBandwidthCounter() *BackendsBandwidthCounter {
 		Traffic:  make(chan core.ReadWriteCount),
 		Out:      make(chan BandwidthStats),
 		stop:     make(chan bool),
+		Done:     make(chan struct{}),
 	}
 }
 
@@ -59,6 +67,9 @@ func NewBackendsBandwidthCounter() *BackendsBandwidthCounter {
 func (this *BackendsBandwidthCounter) Start() {
 
 	go func() {
+
+		defer close(this.Done)
+
 		for {
 			select {
 
@@ -71,10 +82,6 @@ func (this *BackendsBandwidthCounter) Start() {
 				}
 				this.counters = nil
 
-				// close channels
-				close(this.In)
-				close(this.Traffic)
-				close(this.Out)
 				return
 
 			// new backends available
@@ -87,7 +94,11 @@ func (this *BackendsBandwidthCounter) Start() {
 				counter, ok := this.counters[rwc.Target]
 				// ignore stats for backend that is not is list
 				if ok {
-					counter.Traffic <- rwc
+					select {
+					case counter.Traffic <- rwc:
+					case <-this.stop:
+						return
+					}
 				}
 			}
 
@@ -136,5 +147,7 @@ func (this *BackendsBandwidthCounter) UpdateCounters(targets []core.Target) {
  * Stop backends counter
  */
 func (this *BackendsBandwidthCounter) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }

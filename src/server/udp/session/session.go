@@ -60,6 +60,9 @@ type Session struct {
 	conn    net.Conn
 	backend core.Backend
 
+	//closed tracks whether the session counter has been decremented
+	closed uint32
+
 	//communication
 	out     chan packet
 	stopC   chan struct{}
@@ -114,21 +117,31 @@ func NewSession(clientAddr *net.UDPAddr, conn net.Conn, backend core.Backend, sc
 
 				if err != nil {
 					log.Errorf("Could not write data to udp connection: %v", err)
-					break
+					// `break` would only leave the select; close the session
+					// so its connection count is reclaimed exactly once.
+					s.Close()
+					continue
 				}
 
 				if n != pkt.len {
 					log.Errorf("Short write error: should write %d bytes, but %d written", pkt.len, n)
-					break
+					s.Close()
+					continue
 				}
 
 				s.scheduler.IncrementTx(s.backend, uint(n))
 
 				if s.cfg.MaxRequests > 0 && atomic.AddUint64(&s.sent, 1) > s.cfg.MaxRequests {
 					log.Errorf("Restricted to send more UDP packets")
-					break
+					s.Close()
+					continue
 				}
 			case <-s.stopC:
+				// Decrement exactly once, even if several code paths
+				// (idle timeout, read error, explicit Close) race here.
+				if !atomic.CompareAndSwapUint32(&s.closed, 0, 1) {
+					continue
+				}
 				atomic.StoreUint32(&s.stopped, 1)
 				if t != nil {
 					t.Stop()

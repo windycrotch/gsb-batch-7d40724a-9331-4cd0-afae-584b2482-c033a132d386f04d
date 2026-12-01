@@ -7,6 +7,9 @@ package healthcheck
  */
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"github.com/yyyar/gobetween/config"
 	"github.com/yyyar/gobetween/core"
 )
@@ -60,6 +63,13 @@ type Healthcheck struct {
 
 	/* Channel to handle stop */
 	stop chan bool
+
+	/* Closed when the healthcheck goroutine has stopped */
+	done chan struct{}
+
+	/* Lifecycle flags */
+	started  uint32
+	stopOnce sync.Once
 }
 
 /**
@@ -93,6 +103,7 @@ func New(strategy string, cfg config.HealthcheckConfig) *Healthcheck {
 		Out:     make(chan CheckResult),
 		workers: []*Worker{},
 		stop:    make(chan bool),
+		done:    make(chan struct{}),
 	}
 
 	return &h
@@ -103,7 +114,14 @@ func New(strategy string, cfg config.HealthcheckConfig) *Healthcheck {
  */
 func (this *Healthcheck) Start() {
 
+	if !atomic.CompareAndSwapUint32(&this.started, 0, 1) {
+		return
+	}
+
 	go func() {
+
+		defer close(this.done)
+
 		for {
 			select {
 
@@ -208,5 +226,11 @@ func (this *Healthcheck) InitialBackendHealthCheckStatus() HealthCheckStatus {
  * Stop healthcheck
  */
 func (this *Healthcheck) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		if atomic.LoadUint32(&this.started) == 0 {
+			return
+		}
+
+		close(this.stop)
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -19,8 +20,12 @@ const (
 )
 
 var (
-	metricsDisabled bool = false
-	log                  = logging.For("metrics")
+	// Set once metrics.Start has run. Reporting before initialization (e.g.
+	// during startup or in unit tests) must be a no-op instead of dereferencing
+	// nil collectors.
+	initialized     uint32
+	metricsDisabled uint32
+	log             = logging.For("metrics")
 
 	buildInfo *prometheus.GaugeVec
 	version   string
@@ -43,6 +48,10 @@ var (
 	backendTxSecond           *prometheus.GaugeVec
 	backendLive               *prometheus.GaugeVec
 )
+
+func ready() bool {
+	return atomic.LoadUint32(&initialized) == 1 && atomic.LoadUint32(&metricsDisabled) == 0
+}
 
 func defineMetrics() {
 
@@ -159,7 +168,8 @@ func Start(cfg config.MetricsConfig) {
 
 	if !cfg.Enabled {
 		log.Info("Metrics disabled")
-		metricsDisabled = true
+		atomic.StoreUint32(&metricsDisabled, 1)
+		atomic.StoreUint32(&initialized, 1)
 		return
 	}
 
@@ -185,6 +195,8 @@ func Start(cfg config.MetricsConfig) {
 	prometheus.MustRegister(backendTxSecond)
 	prometheus.MustRegister(backendLive)
 
+	atomic.StoreUint32(&initialized, 1)
+
 	http.Handle("/metrics", promhttp.Handler())
 	go func() {
 		log.Errorf("Failed to listen and serve prometeus metrics endpoint: %v", http.ListenAndServe(cfg.Bind, nil))
@@ -192,7 +204,7 @@ func Start(cfg config.MetricsConfig) {
 }
 
 func RemoveServer(server string, backends map[core.Target]*core.Backend) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 
@@ -209,7 +221,7 @@ func RemoveServer(server string, backends map[core.Target]*core.Backend) {
 }
 
 func RemoveBackend(server string, backend *core.Backend) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 
@@ -224,7 +236,7 @@ func RemoveBackend(server string, backend *core.Backend) {
 }
 
 func ReportHandleBackendLiveChange(server string, target core.Target, live bool) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 
@@ -237,7 +249,7 @@ func ReportHandleBackendLiveChange(server string, target core.Target, live bool)
 }
 
 func ReportHandleConnectionsChange(server string, connections uint) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 
@@ -245,7 +257,7 @@ func ReportHandleConnectionsChange(server string, connections uint) {
 }
 
 func ReportHandleStatsChange(server string, bs counters.BandwidthStats) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 
@@ -256,7 +268,7 @@ func ReportHandleStatsChange(server string, bs counters.BandwidthStats) {
 }
 
 func ReportHandleBackendStatsChange(server string, target core.Target, backends map[core.Target]*core.Backend) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 
@@ -271,7 +283,7 @@ func ReportHandleBackendStatsChange(server string, target core.Target, backends 
 }
 
 func ReportHandleOp(server string, target core.Target, backends map[core.Target]*core.Backend) {
-	if metricsDisabled {
+	if !ready() {
 		return
 	}
 

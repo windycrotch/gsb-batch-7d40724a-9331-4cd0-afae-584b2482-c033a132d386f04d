@@ -9,6 +9,8 @@ package tcp
 import (
 	"crypto/tls"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yyyar/gobetween/balance"
@@ -61,6 +63,14 @@ type Server struct {
 	/* Stop channel */
 	stop chan bool
 
+	/* Closed when the server controller goroutine has stopped */
+	done chan struct{}
+
+	/* Lifecycle flags */
+	started  uint32
+	stopped  uint32
+	stopOnce sync.Once
+
 	/* Tls config used to connect to backends */
 	backendsTlsConfg *tls.Config
 
@@ -91,6 +101,7 @@ func New(name string, cfg config.Server) (*Server, error) {
 		name:         name,
 		cfg:          cfg,
 		stop:         make(chan bool),
+		done:         make(chan struct{}),
 		disconnect:   make(chan net.Conn),
 		connect:      make(chan *core.TcpContext),
 		clients:      make(map[string]net.Conn),
@@ -135,13 +146,23 @@ func (this *Server) Cfg() config.Server {
  */
 func (this *Server) Start() error {
 
+	if !atomic.CompareAndSwapUint32(&this.started, 0, 1) {
+		return nil
+	}
+
 	var err error
 	this.tlsConfig, err = tlsutil.MakeTlsConfig(this.cfg.Tls, this.GetCertificate)
 	if err != nil {
+		// Nothing has been started yet; allow a later Start attempt.
+		atomic.StoreUint32(&this.started, 0)
 		return err
 	}
 
 	go func() {
+
+		// Release everyone waiting on the server lifecycle, no matter how
+		// the controller goroutine exits.
+		defer close(this.done)
 
 		for {
 			select {
@@ -152,6 +173,11 @@ func (this *Server) Start() error {
 				this.HandleClientConnect(ctx)
 
 			case <-this.stop:
+				// Refuse new connections/hand-offs before shutting anything
+				// down, so in-flight goroutines never write into released
+				// channels or scheduler state.
+				atomic.StoreUint32(&this.stopped, 1)
+
 				this.scheduler.Stop()
 				this.statsHandler.Stop()
 				if this.listener != nil {
@@ -187,7 +213,7 @@ func (this *Server) Start() error {
 func (this *Server) HandleClientDisconnect(client net.Conn) {
 	client.Close()
 	delete(this.clients, client.RemoteAddr().String())
-	this.statsHandler.Connections <- uint(len(this.clients))
+	this.statsHandler.ReportConnections(uint(len(this.clients)))
 }
 
 /**
@@ -204,10 +230,16 @@ func (this *Server) HandleClientConnect(ctx *core.TcpContext) {
 	}
 
 	this.clients[client.RemoteAddr().String()] = client
-	this.statsHandler.Connections <- uint(len(this.clients))
+	this.statsHandler.ReportConnections(uint(len(this.clients)))
 	go func() {
 		this.handle(ctx)
-		this.disconnect <- client
+
+		// Must never block if the server stopped while this connection
+		// was being handled.
+		select {
+		case this.disconnect <- client:
+		case <-this.done:
+		}
 	}()
 }
 
@@ -216,10 +248,16 @@ func (this *Server) HandleClientConnect(ctx *core.TcpContext) {
  */
 func (this *Server) Stop() {
 
-	log := logging.For("server.Listen")
-	log.Info("Stopping ", this.name)
+	this.stopOnce.Do(func() {
+		log := logging.For("server.Listen")
+		log.Info("Stopping ", this.name)
 
-	this.stop <- true
+		if atomic.LoadUint32(&this.started) == 0 {
+			return
+		}
+
+		close(this.stop)
+	})
 }
 
 func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
@@ -245,9 +283,16 @@ func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
 		conn = tls.Server(conn, this.tlsConfig)
 	}
 
-	this.connect <- &core.TcpContext{
+	ctx := &core.TcpContext{
 		hostname,
 		conn,
+	}
+
+	// Do not block if the server stopped while SNI/TLS was being processed.
+	select {
+	case this.connect <- ctx:
+	case <-this.done:
+		conn.Close()
 	}
 
 }
@@ -308,6 +353,7 @@ func (this *Server) handle(ctx *core.TcpContext) {
 	backend, err := this.scheduler.TakeBackend(ctx)
 	if err != nil {
 		log.Error(err, "; Closing connection: ", clientConn.RemoteAddr())
+		clientConn.Close()
 		return
 	}
 
@@ -324,10 +370,21 @@ func (this *Server) handle(ctx *core.TcpContext) {
 	}
 
 	if err != nil {
+		// The backend was elected but the connection was not established:
+		// release the election and account it as refused. No active connection
+		// is created on this path, so no decrement will follow.
 		this.scheduler.IncrementRefused(*backend)
 		log.Error(err)
+		clientConn.Close()
 		return
 	}
+
+	/*
+	 * Backend connection established: account exactly one active connection
+	 * for its whole lifetime. Every way it can end from here on (normal
+	 * close, idle timeout, proxy protocol failure, ...) is covered by the
+	 * single deferred decrement below.
+	 */
 	this.scheduler.IncrementConnection(*backend)
 	defer this.scheduler.DecrementConnection(*backend)
 
@@ -339,10 +396,14 @@ func (this *Server) handle(ctx *core.TcpContext) {
 			err := proxyprotocol.SendProxyProtocolV1(clientConn, backendConn)
 			if err != nil {
 				log.Error(err)
+				backendConn.Close()
+				clientConn.Close()
 				return
 			}
 		default:
 			log.Error("Unsupported proxy_protocol version " + this.cfg.ProxyProtocol.Version + ", aborting connection")
+			backendConn.Close()
+			clientConn.Close()
 			return
 		}
 	}

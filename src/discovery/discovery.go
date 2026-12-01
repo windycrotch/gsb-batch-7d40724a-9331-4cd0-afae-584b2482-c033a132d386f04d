@@ -7,6 +7,8 @@ package discovery
  */
 
 import (
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yyyar/gobetween/config"
@@ -86,6 +88,23 @@ type Discovery struct {
 	 * Channel for stopping discovery
 	 */
 	stop chan bool
+
+	/**
+	 * Closed when the discovery goroutine has finished
+	 */
+	done chan struct{}
+
+	/**
+	 * Lifecycle flags
+	 */
+	started  uint32
+	stopped  uint32
+	stopOnce sync.Once
+
+	/**
+	 * Signals that the discovery goroutine has fully stopped
+	 */
+	Done chan struct{}
 }
 
 /**
@@ -95,8 +114,17 @@ func (this *Discovery) Start() {
 
 	log := logging.For("discovery")
 
+	if !atomic.CompareAndSwapUint32(&this.started, 0, 1) {
+		return
+	}
+
 	this.out = make(chan []core.Backend)
 	this.stop = make(chan bool)
+
+	if this.done == nil {
+		this.done = make(chan struct{})
+	}
+	this.Done = this.done
 
 	// Prepare interval
 	interval, err := time.ParseDuration(this.cfg.Interval)
@@ -106,6 +134,8 @@ func (this *Discovery) Start() {
 
 	// TODO: rewrite with channels for stop
 	go func() {
+		defer close(this.done)
+
 		for {
 			backends, err := this.fetch(this.cfg)
 
@@ -163,8 +193,13 @@ func (this *Discovery) send() bool {
 	case <-this.stop:
 		return false
 	default:
-		this.out <- *this.backends
+	}
+
+	select {
+	case this.out <- *this.backends:
 		return true
+	case <-this.stop:
+		return false
 	}
 }
 
@@ -194,7 +229,18 @@ func (this *Discovery) wait(interval time.Duration) bool {
  * Stop discovery
  */
 func (this *Discovery) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		atomic.StoreUint32(&this.stopped, 1)
+
+		if atomic.LoadUint32(&this.started) == 0 {
+			return
+		}
+
+		// Closing the channel reliably wakes up the possibly-idle discovery
+		// goroutine. If it already exited (e.g. static discovery finishes
+		// after its first fetch), the closed channel is simply never read.
+		close(this.stop)
+	})
 }
 
 /**

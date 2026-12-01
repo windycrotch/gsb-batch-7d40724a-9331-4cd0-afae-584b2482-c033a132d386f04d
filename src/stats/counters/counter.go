@@ -7,6 +7,7 @@ package counters
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -41,6 +42,12 @@ type BandwidthCounter struct {
 	/* Stop channel */
 	stop chan bool
 
+	/* Closed when the counter goroutine has stopped */
+	Done chan struct{}
+
+	/* Makes Stop safe to call multiple times and non-blocking */
+	stopOnce sync.Once
+
 	/* Output channel for bandwidth stats */
 	Out chan BandwidthStats
 }
@@ -62,6 +69,7 @@ func NewBandwidthCounter(interval time.Duration, out chan BandwidthStats) *Bandw
 		Out:         out,
 		Traffic:     make(chan core.ReadWriteCount),
 		stop:        make(chan bool),
+		Done:        make(chan struct{}),
 	}
 }
 
@@ -72,16 +80,17 @@ func (this *BandwidthCounter) Start() {
 
 	go func() {
 
+		defer close(this.Done)
+
 		for {
 			select {
 
 			// Stop requested
 			case <-this.stop:
 				this.ticker.Stop()
-				close(this.Traffic)
 				return
 
-				// New counting cycle
+			// New counting cycle
 			case <-this.ticker.C:
 
 				if !this.newTxRx {
@@ -101,10 +110,15 @@ func (this *BandwidthCounter) Start() {
 					this.newTxRx = false
 				}
 
-				// Send results to out
-				this.Out <- this.BandwidthStats
+				// Send results to out. This send must never block stop.
+				select {
+				case this.Out <- this.BandwidthStats:
+				case <-this.stop:
+					this.ticker.Stop()
+					return
+				}
 
-				// New traffic deltas available
+			// New traffic deltas available
 			case rwc := <-this.Traffic:
 				this.newTxRx = true
 				this.RxTotal += uint64(rwc.CountRead)
@@ -115,8 +129,11 @@ func (this *BandwidthCounter) Start() {
 }
 
 /**
- * Stops bandwidth counter
+ * Stops bandwidth counter. Never blocks: the counter goroutine releases its
+ * resources on its own once it observes the stop request.
  */
 func (this *BandwidthCounter) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }

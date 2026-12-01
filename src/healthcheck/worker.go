@@ -83,7 +83,6 @@ func (this *Worker) Start() {
 			/* request to stop worker */
 			case <-this.stop:
 				ticker.Stop()
-				//close(c) // TODO: Check!
 				return
 			}
 		}
@@ -117,7 +116,10 @@ func (this *Worker) process(checkResult CheckResult) {
 		this.LastResult = checkResult
 
 		log.Info("Sending to scheduler: ", this.LastResult)
-		this.out <- checkResult
+		select {
+		case this.out <- checkResult:
+		case <-this.stop:
+		}
 	}
 }
 
