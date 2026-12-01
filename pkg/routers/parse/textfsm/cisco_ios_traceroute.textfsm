@@ -1,0 +1,17 @@
+Value Filldown target ([^)\s]+)
+Value Filldown source (\S+)
+Value Required ttl (\d+)
+Value ip1 ([0-9a-fA-F:.]+)
+Value hostname1 ([\w.\-]+)
+Value asn1 (\d+)
+Value rtt_ms1 (\d+(?:\.\d+)?)
+Value rtt_ms2 (\d+(?:\.\d+)?)
+Value rtt_ms3 (\d+(?:\.\d+)?)
+
+Start
+  ^Tracing\s+the\s+route\s+to\s+(?:\S+\s+\()?${target}\)?
+  ^\s*${ttl}\s+${hostname1}\s+\(${ip1}\)(?:\s+\[AS\s+${asn1}\])?\s+${rtt_ms1}\s+msec\s+${rtt_ms2}\s+msec\s+${rtt_ms3}\s+msec -> Record
+  ^\s*${ttl}\s+${ip1}(?:\s+\[AS\s+${asn1}\])?\s+${rtt_ms1}\s+msec\s+${rtt_ms2}\s+msec\s+${rtt_ms3}\s+msec -> Record
+  ^\s*${ttl}\s+${ip1}(?:\s+\[AS\s+${asn1}\])?\s+${rtt_ms1}\s+msec\s+${rtt_ms2}\s+msec\s+\* -> Record
+  ^\s*${ttl}\s+${ip1}(?:\s+\[AS\s+${asn1}\])?\s+${rtt_ms1}\s+msec\s+\*\s+\* -> Record
+  ^\s*${ttl}\s+\*\s+\*\s+\* -> Record

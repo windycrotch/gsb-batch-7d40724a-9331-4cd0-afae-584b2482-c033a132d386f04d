@@ -1,0 +1,23 @@
+Value Filldown local_asn (\d+)
+Value Filldown router_id ([0-9a-fA-F:.]+)
+Value Required peer_ip ([0-9a-fA-F:.]+)
+Value peer_asn (\d+)
+Value description (\S(?:.*?\S)?)
+Value uptime (\S+)
+Value state (\w+(?:\s*\(\w+\))?)
+Value prefixes_received (\d+)
+Value prefixes_accepted (\d+)
+
+Start
+  ^BGP summary information for VRF\s+\S+
+  ^Router identifier\s+${router_id},\s+local AS number\s+${local_asn}
+  ^\s*Neighbor Status Codes:.*$$
+  ^\s*(?:Description\s+)?Neighbor\s+V\s+AS\s+MsgRcvd\s+MsgSent.*$$ -> Peers
+
+Peers
+  ^BGP summary information for VRF -> Start
+  ^\s*(?:Description\s+)?Neighbor\s+V\s+AS\s+MsgRcvd\s+MsgSent.*$$
+  ^\s*Neighbor Status Codes:.*$$
+  ^\s+(?:${description}\s{2,})?${peer_ip}\s+\d+\s+${peer_asn}\s+\d+\s+\d+\s+\d+\s+\d+\s+${uptime}\s+${state}\s+${prefixes_received}\s+${prefixes_accepted}\s*$$ -> Record
+  ^\s+(?:${description}\s{2,})?${peer_ip}\s+\d+\s+${peer_asn}\s+\d+\s+\d+\s+\d+\s+\d+\s+${uptime}\s+${state}\s*$$ -> Record
+  ^\s*$$ -> Start

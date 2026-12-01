@@ -1,0 +1,831 @@
+package grpc
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"strconv"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"github.com/AS203038/looking-glass/pkg/bmp"
+	"github.com/AS203038/looking-glass/pkg/errs"
+	"github.com/AS203038/looking-glass/pkg/logging"
+	"github.com/AS203038/looking-glass/pkg/routers/parse"
+	"github.com/AS203038/looking-glass/pkg/utils"
+	pb "github.com/AS203038/looking-glass/protobuf/lookingglass/v0"
+	"github.com/AS203038/looking-glass/protobuf/lookingglass/v0/lookingglassconnect"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// rpcLog is the component-tagged logger used by every RPC handler.
+var rpcLog = logging.Component("rpc")
+
+// rpcLogTag builds the slog attributes describing one RPC invocation.
+func rpcLogTag(op string, routerID int64, ri *utils.RouterInstance) []slog.Attr {
+	attrs := []slog.Attr{
+		slog.String("op", op),
+		slog.Int64("router_id", routerID),
+	}
+	if ri != nil && ri.Config != nil {
+		attrs = append(attrs,
+			slog.String("router", ri.Config.Name),
+			slog.String("type", ri.Config.Type))
+	}
+	return attrs
+}
+
+// logRPCError emits one structured WARN event describing a failed RPC.
+func logRPCError(tag []slog.Attr, stage string, err error) {
+	attrs := make([]slog.Attr, 0, len(tag)+2)
+	attrs = append(attrs, tag...)
+	attrs = append(attrs, slog.String("stage", stage), slog.Any("err", err))
+	rpcLog.LogAttrs(context.Background(), slog.LevelWarn, "rpc failed", attrs...)
+}
+
+// logRPCStart emits a DEBUG event at the top of a successful RPC handler.
+func logRPCStart(tag []slog.Attr) {
+	rpcLog.LogAttrs(context.Background(), slog.LevelDebug, "rpc start", tag...)
+}
+
+// logRPCOK emits an INFO event summarising a successful RPC.
+func logRPCOK(tag []slog.Attr, start time.Time, raw []byte, pr parse.Result) {
+	attrs := make([]slog.Attr, 0, len(tag)+4)
+	attrs = append(attrs, tag...)
+	attrs = append(attrs,
+		slog.Duration("duration", time.Since(start)),
+		slog.Int("result_bytes", len(raw)),
+		slog.String("parser_kind", pr.Kind.String()),
+		slog.String("parse_status", pr.Status.String()))
+	rpcLog.LogAttrs(context.Background(), slog.LevelInfo, "rpc ok", attrs...)
+}
+
+// logRPCMetaStart emits a DEBUG event at the top of a metadata RPC
+// handler (one with no router context, like GetInfo or GetRouters).
+func logRPCMetaStart(op string, extra ...slog.Attr) {
+	attrs := make([]slog.Attr, 0, len(extra)+1)
+	attrs = append(attrs, slog.String("op", op))
+	attrs = append(attrs, extra...)
+	rpcLog.LogAttrs(context.Background(), slog.LevelDebug, "rpc start", attrs...)
+}
+
+// logRPCMetaOK emits an INFO event summarising a successful metadata
+// RPC. Metadata RPCs have no parser kind / status, so those fields are
+// deliberately absent here.
+func logRPCMetaOK(op string, start time.Time, extra ...slog.Attr) {
+	attrs := make([]slog.Attr, 0, len(extra)+2)
+	attrs = append(attrs, slog.String("op", op),
+		slog.Duration("duration", time.Since(start)))
+	attrs = append(attrs, extra...)
+	rpcLog.LogAttrs(context.Background(), slog.LevelInfo, "rpc ok", attrs...)
+}
+
+// runParser invokes the vendor-template-declared parser for op against
+// raw; falls back to [parse.Disabled] when the router exposes no parser.
+func runParser(ri *utils.RouterInstance, op parse.Op, raw []byte) parse.Result {
+	type parserAware interface {
+		Parser(op string) (parse.Parser, parse.Config)
+	}
+	pa, ok := ri.Router.(parserAware)
+	if !ok {
+		return parse.Disabled()
+	}
+	p, cfg := pa.Parser(string(op))
+	return p.Parse(op, raw, cfg)
+}
+
+// joinSSH concatenates per-command stdout strings into the wire `result` bytes.
+func joinSSH(parts []string) []byte {
+	if len(parts) == 0 {
+		return nil
+	}
+	total := len(parts) - 1
+	for _, p := range parts {
+		total += len(p)
+	}
+	buf := make([]byte, 0, total)
+	for i, p := range parts {
+		if i > 0 {
+			buf = append(buf, '\n')
+		}
+		buf = append(buf, p...)
+	}
+	return buf
+}
+
+// bmpRoutesToProto converts BMP route records into preallocated protobuf BGPPath messages.
+func bmpRoutesToProto(routes []bmp.RouteInfo) []*pb.BGPPath {
+	pbPaths := make([]*pb.BGPPath, 0, len(routes))
+	for _, r := range routes {
+		pbPaths = append(pbPaths, &pb.BGPPath{
+			Prefix:           r.Prefix,
+			AsPath:           r.ASPath,
+			Nexthop:          r.NextHop,
+			Communities:      r.Communities,
+			LargeCommunities: r.LargeCommunities,
+		})
+	}
+	return pbPaths
+}
+
+// nowPB returns the current server time as a *timestamppb.Timestamp.
+func nowPB() *timestamppb.Timestamp {
+	ts := time.Now()
+	return &timestamppb.Timestamp{
+		Seconds: ts.Unix(),
+		Nanos:   int32(ts.Nanosecond()),
+	}
+}
+
+// markCacheHit labels the in-flight RPC response with an X-Cache: HIT
+// header. It is a no-op when ctx carries no server [connect.CallInfo], which
+// happens only when a handler is invoked outside a connect.Server.
+func markCacheHit(ctx context.Context) {
+	if info, ok := connect.CallInfoForServerContext(ctx); ok {
+		info.ResponseHeader().Set("X-Cache", "HIT")
+	}
+}
+
+// LookingGlassService is the ConnectRPC implementation of the
+// LookingGlassService protobuf service.
+type LookingGlassService struct {
+	lookingglassconnect.UnimplementedLookingGlassServiceHandler
+	// ctx is the server-lifetime context.
+	ctx context.Context
+	// rts is the immutable router catalogue populated at startup.
+	rts utils.RouterMap
+}
+
+var _ lookingglassconnect.LookingGlassServiceHandler = (*LookingGlassService)(nil)
+
+// NewLookingGlassService constructs the [LookingGlassService] handler
+// bound to ctx and the supplied router catalogue.
+func NewLookingGlassService(ctx context.Context, rts utils.RouterMap) lookingglassconnect.LookingGlassServiceHandler {
+	return &LookingGlassService{
+		ctx: ctx,
+		rts: rts,
+	}
+}
+
+// GetInfo returns the server's hostname and version string.
+func (s *LookingGlassService) GetInfo(ctx context.Context, req *emptypb.Empty) (*pb.GetInfoResponse, error) {
+	start := time.Now()
+	logRPCMetaStart("GetInfo")
+	h, err := os.Hostname()
+	if err != nil {
+		h = "unknown"
+	}
+	version := utils.Version()
+	logRPCMetaOK("GetInfo", start,
+		slog.String("hostname", h),
+		slog.String("version", version))
+	return &pb.GetInfoResponse{
+		Hostname: h,
+		Version:  version,
+	}, nil
+}
+
+// GetRouters returns one page of the router catalogue. Defaults: limit=10, page=1.
+func (s *LookingGlassService) GetRouters(ctx context.Context, req *pb.GetRoutersRequest) (*pb.GetRoutersResponse, error) {
+	tStart := time.Now()
+	var ret []*pb.Router
+	lim := req.GetLimit()
+	page := req.GetPageToken()
+	total := uint32(len(s.rts))
+	logRPCMetaStart("GetRouters",
+		slog.Uint64("limit", uint64(lim)),
+		slog.Uint64("page", uint64(page)),
+		slog.Uint64("total", uint64(total)))
+	if lim == 0 {
+		lim = 10
+	}
+	if page == 0 {
+		page = 1
+	}
+	start := (page - 1) * lim
+	end := start + lim
+	if end > total {
+		end = total
+	}
+	if start > total {
+		logRPCMetaOK("GetRouters", tStart,
+			slog.Int("returned", 0),
+			slog.Uint64("total", uint64(total)),
+			slog.Uint64("next_page", 0))
+		return &pb.GetRoutersResponse{}, nil
+	}
+	ret = make([]*pb.Router, 0, end-start)
+	for k, v := range s.rts[start:end] {
+		ret = append(ret, &pb.Router{
+			Name:     v.Config.Name,
+			Location: v.Config.Location,
+			Id:       int64(start) + int64(k) + 1,
+			Health: &pb.RouterHealth{
+				Healthy: v.HealthCheck.Healthy,
+				Timestamp: &timestamppb.Timestamp{
+					Seconds: v.HealthCheck.Checked.Unix(),
+					Nanos:   int32(v.HealthCheck.Checked.Nanosecond()),
+				},
+			},
+			BmpActive: bmp.IsBMPActive(ctx, rpcCacheClient, v.Config.Name),
+		})
+	}
+	var nextPage uint32
+	if end < total {
+		np := page + 1
+		nextPage = np
+	}
+	logRPCMetaOK("GetRouters", tStart,
+		slog.Int("returned", len(ret)),
+		slog.Uint64("total", uint64(total)),
+		slog.Uint64("next_page", uint64(nextPage)))
+	return &pb.GetRoutersResponse{
+		Routers:  ret,
+		NextPage: nextPage,
+	}, nil
+}
+
+// Ping executes the ping command sequence against the requested router.
+func (s *LookingGlassService) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("Ping", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("Ping", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	target, err := utils.NewIPNetFromProtobuf(req.GetTarget())
+	if err != nil {
+		logRPCError(tag, "parse_target", err)
+		return nil, errs.IPInvalid
+	}
+	key := pingCacheKey(rt, target.String())
+	var cached pb.PingResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+	ret, err := ri.Ping(ctx, target)
+	if err != nil {
+		logRPCError(tag, "ping_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpPing, raw)
+	resp := &pb.PingResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if ps, ok := pr.Payload.(*pb.PingStats); ok {
+		resp.Parsed = ps
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// Traceroute executes the traceroute command sequence against the requested router.
+func (s *LookingGlassService) Traceroute(ctx context.Context, req *pb.TracerouteRequest) (*pb.TracerouteResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("Traceroute", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("Traceroute", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	target, err := utils.NewIPNetFromProtobuf(req.GetTarget())
+	if err != nil {
+		logRPCError(tag, "parse_target", err)
+		return nil, errs.IPInvalid
+	}
+	key := tracerouteCacheKey(rt, target.String())
+	var cached pb.TracerouteResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+	ret, err := ri.Traceroute(ctx, target)
+	if err != nil {
+		logRPCError(tag, "traceroute_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpTraceroute, raw)
+	resp := &pb.TracerouteResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if tp, ok := pr.Payload.(*pb.TracerouteParsed); ok {
+		resp.Parsed = tp
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// BGPSummary executes the neighbour-summary command sequence against the requested router.
+func (s *LookingGlassService) BGPSummary(ctx context.Context, req *pb.BGPSummaryRequest) (*pb.BGPSummaryResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("BGPSummary", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("BGPSummary", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	key := bgpSummaryCacheKey(rt)
+	var cached pb.BGPSummaryResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+
+	// Try BMP first
+	if bmp.IsBMPActive(ctx, rpcCacheClient, ri.Config.Name) {
+		peers, err := bmp.GetBMPPeers(ctx, rpcCacheClient, ri.Config.Name)
+		if err != nil {
+			logRPCError(tag, "bgp_summary_bmp_get", err)
+			return nil, connect.NewError(connect.CodeInternal, "BMP datastore lookup failed")
+		}
+		pbPeers := make([]*pb.BGPPeer, 0, len(peers))
+		for _, p := range peers {
+			pbPeers = append(pbPeers, &pb.BGPPeer{
+				PeerIp:           p.IP,
+				PeerAsn:          p.ASN,
+				State:            p.State,
+				UptimeSeconds:    p.UptimeSeconds,
+				PrefixesReceived: p.PrefixesReceived,
+				PrefixesAccepted: p.PrefixesAccepted,
+			})
+		}
+		resp := &pb.BGPSummaryResponse{
+			Result:    []byte("Served from stateless BMP Redis store\n"),
+			Timestamp: nowPB(),
+			Parsed: &pb.BGPSummaryParsed{
+				Peers: pbPeers,
+			},
+			ParserKind:  pb.ParserKind_PARSER_KIND_BUILTIN,
+			ParseStatus: pb.ParseStatus_PARSE_STATUS_OK,
+		}
+		rpcCacheSet(ctx, key, resp)
+		logRPCOK(tag, start, resp.Result, parse.Result{Kind: pb.ParserKind_PARSER_KIND_BUILTIN, Status: pb.ParseStatus_PARSE_STATUS_OK})
+		return resp, nil
+	}
+
+	ret, err := ri.BGPSummary(ctx)
+	if err != nil {
+		logRPCError(tag, "bgp_summary_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpBGPSummary, raw)
+	resp := &pb.BGPSummaryResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if bs, ok := pr.Payload.(*pb.BGPSummaryParsed); ok {
+		resp.Parsed = bs
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// BGPRoute executes the bgp.route command sequence against the requested router.
+func (s *LookingGlassService) BGPRoute(ctx context.Context, req *pb.BGPRouteRequest) (*pb.BGPRouteResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("BGPRoute", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("BGPRoute", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	target, err := utils.NewIPNetFromProtobuf(req.GetTarget())
+	if err != nil {
+		logRPCError(tag, "parse_target", err)
+		return nil, errs.IPInvalid
+	}
+	key := bgpRouteCacheKey(rt, target.String())
+	var cached pb.BGPRouteResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+
+	// Try BMP first
+	if bmp.IsBMPActive(ctx, rpcCacheClient, ri.Config.Name) {
+		routes, err := bmp.FindBMPRoutesByPrefix(ctx, rpcCacheClient, ri.Config.Name, target.String())
+		if err != nil {
+			logRPCError(tag, "bgp_route_bmp_get", err)
+			return nil, connect.NewError(connect.CodeInternal, "BMP datastore lookup failed")
+		}
+		pbPaths := bmpRoutesToProto(routes)
+		resp := &pb.BGPRouteResponse{
+			Result:    []byte("Served from stateless BMP Redis store\n"),
+			Timestamp: nowPB(),
+			Parsed: &pb.BGPPaths{
+				Paths: pbPaths,
+			},
+			ParserKind:  pb.ParserKind_PARSER_KIND_BUILTIN,
+			ParseStatus: pb.ParseStatus_PARSE_STATUS_OK,
+		}
+		rpcCacheSet(ctx, key, resp)
+		logRPCOK(tag, start, resp.Result, parse.Result{Kind: pb.ParserKind_PARSER_KIND_BUILTIN, Status: pb.ParseStatus_PARSE_STATUS_OK})
+		return resp, nil
+	}
+
+	ret, err := ri.BGPRoute(ctx, target)
+	if err != nil {
+		logRPCError(tag, "bgp_route_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpBGPRoute, raw)
+	resp := &pb.BGPRouteResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if bp, ok := pr.Payload.(*pb.BGPPaths); ok {
+		resp.Parsed = bp
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// BGPPeerRoutes executes peer-specific routing lookups.
+func (s *LookingGlassService) BGPPeerRoutes(ctx context.Context, req *pb.BGPPeerRoutesRequest) (*pb.BGPPeerRoutesResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("BGPPeerRoutes", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("BGPPeerRoutes", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+
+	peerIP := req.GetPeerIp()
+	peerName := req.GetPeerName()
+
+	// Sanitize inputs
+	var err error
+	if peerName != "" {
+		peerName, err = utils.SanitizeBGPPeerName(peerName)
+		if err != nil {
+			logRPCError(tag, "sanitize_peer_name", err)
+			return nil, err
+		}
+	}
+	var scopedPeer bool
+	if peerIP != "" {
+		addr, err := utils.SanitizePeerIP(peerIP)
+		if err != nil {
+			logRPCError(tag, "sanitize_peer_ip", err)
+			return nil, err
+		}
+		peerIP = addr.String()
+		scopedPeer = addr.Zone() != ""
+	}
+
+	qTypeStr := ""
+	switch req.GetQueryType() {
+	case pb.PeerRouteQueryType_PEER_ROUTE_QUERY_TYPE_RECEIVED:
+		qTypeStr = "received"
+	case pb.PeerRouteQueryType_PEER_ROUTE_QUERY_TYPE_ACCEPTED:
+		qTypeStr = "accepted"
+	case pb.PeerRouteQueryType_PEER_ROUTE_QUERY_TYPE_REJECTED:
+		qTypeStr = "rejected"
+	case pb.PeerRouteQueryType_PEER_ROUTE_QUERY_TYPE_ADVERTISED:
+		qTypeStr = "advertised"
+	default:
+		return nil, connect.NewError(connect.CodeInvalidArgument, "unsupported query type")
+	}
+
+	limit := int64(req.GetLimit())
+	if limit <= 0 {
+		limit = 50
+	}
+	var cursor uint64
+	if req.GetPageToken() != "" {
+		c, err := strconv.ParseUint(req.GetPageToken(), 10, 64)
+		if err == nil {
+			cursor = c
+		}
+	}
+
+	key := rpcCacheKeyPrefix() + "peerroutes:" + strconv.FormatInt(rt, 10) + ":" + peerIP + ":" + peerName + ":" + qTypeStr + ":" + strconv.FormatUint(cursor, 10) + ":" + strconv.FormatInt(limit, 10)
+	var cached pb.BGPPeerRoutesResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+
+	// Try BMP first. BMP keys a peer by its address only, so it cannot select the interface of a scoped peer.
+	if !scopedPeer && bmp.IsBMPActive(ctx, rpcCacheClient, ri.Config.Name) {
+		resolvedIP := peerIP
+		if resolvedIP == "" && peerName != "" {
+			peers, err := bmp.GetBMPPeers(ctx, rpcCacheClient, ri.Config.Name)
+			if err == nil {
+				for _, p := range peers {
+					if p.IP == peerName || p.BGPID == peerName {
+						resolvedIP = p.IP
+						break
+					}
+				}
+			}
+		}
+
+		if resolvedIP == "" {
+			logRPCError(tag, "peer_routes_bmp_no_ip", errors.New("unresolved peer IP under BMP mode"))
+			return nil, connect.NewError(connect.CodeInvalidArgument, "peer IP must be provided or resolvable under BMP mode")
+		}
+
+		routes, nextCursor, err := bmp.GetBMPPeerRoutesPaginated(ctx, rpcCacheClient, ri.Config.Name, resolvedIP, qTypeStr, cursor, limit)
+		if err != nil {
+			logRPCError(tag, "peer_routes_bmp_get", err)
+			return nil, connect.NewError(connect.CodeInternal, "BMP datastore lookup failed")
+		}
+
+		nextPageToken := ""
+		if nextCursor != 0 {
+			nextPageToken = strconv.FormatUint(nextCursor, 10)
+		}
+		resp := &pb.BGPPeerRoutesResponse{
+			Result:    []byte("Served from stateless BMP Redis store\n"),
+			Timestamp: nowPB(),
+			Parsed: &pb.BGPPaths{
+				Paths: bmpRoutesToProto(routes),
+			},
+			ParserKind:    pb.ParserKind_PARSER_KIND_BUILTIN,
+			ParseStatus:   pb.ParseStatus_PARSE_STATUS_OK,
+			NextPageToken: nextPageToken,
+		}
+		rpcCacheSet(ctx, key, resp)
+		logRPCOK(tag, start, resp.Result, parse.Result{Kind: pb.ParserKind_PARSER_KIND_BUILTIN, Status: pb.ParseStatus_PARSE_STATUS_OK})
+		return resp, nil
+	}
+
+	// Fallback to SSH Template execution
+	ret, err := ri.BGPPeerRoutes(ctx, peerIP, peerName, qTypeStr)
+	if err != nil {
+		logRPCError(tag, "peer_routes_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	opName := parse.OpBGPPeerRoutesReceived
+	switch qTypeStr {
+	case "accepted":
+		opName = parse.OpBGPPeerRoutesAccepted
+	case "rejected":
+		opName = parse.OpBGPPeerRoutesRejected
+	case "advertised":
+		opName = parse.OpBGPPeerRoutesAdvertised
+	}
+
+	pr := runParser(ri, opName, raw)
+	resp := &pb.BGPPeerRoutesResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if bp, ok := pr.Payload.(*pb.BGPPaths); ok {
+		resp.Parsed = bp
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// BGPCommunity executes the bgp.community command sequence against the requested router.
+func (s *LookingGlassService) BGPCommunity(ctx context.Context, req *pb.BGPCommunityRequest) (*pb.BGPCommunityResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("BGPCommunity", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("BGPCommunity", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	community := req.GetCommunity()
+	if community == nil {
+		logRPCError(tag, "community_nil", errs.OperationUnknown)
+		return nil, errs.OperationUnknown
+	}
+	commStr, err := utils.SanitizeBGPCommunity(community.GetAsn(), community.GetValue())
+	if err != nil {
+		logRPCError(tag, "sanitize_community", err)
+		return nil, err
+	}
+	key := bgpCommunityCacheKey(rt, commStr)
+	var cached pb.BGPCommunityResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+
+	// Try BMP first
+	if bmp.IsBMPActive(ctx, rpcCacheClient, ri.Config.Name) {
+		routes, err := bmp.FindBMPRoutesByCommunity(ctx, rpcCacheClient, ri.Config.Name, commStr)
+		if err != nil {
+			logRPCError(tag, "bgp_community_bmp_get", err)
+			return nil, connect.NewError(connect.CodeInternal, "BMP datastore lookup failed")
+		}
+		pbPaths := bmpRoutesToProto(routes)
+		resp := &pb.BGPCommunityResponse{
+			Result:    []byte("Served from stateless BMP Redis store\n"),
+			Timestamp: nowPB(),
+			Parsed: &pb.BGPPaths{
+				Paths: pbPaths,
+			},
+			ParserKind:  pb.ParserKind_PARSER_KIND_BUILTIN,
+			ParseStatus: pb.ParseStatus_PARSE_STATUS_OK,
+		}
+		rpcCacheSet(ctx, key, resp)
+		logRPCOK(tag, start, resp.Result, parse.Result{Kind: pb.ParserKind_PARSER_KIND_BUILTIN, Status: pb.ParseStatus_PARSE_STATUS_OK})
+		return resp, nil
+	}
+
+	ret, err := ri.BGPCommunity(ctx, commStr)
+	if err != nil {
+		logRPCError(tag, "bgp_community_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpBGPCommunity, raw)
+	resp := &pb.BGPCommunityResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if bp, ok := pr.Payload.(*pb.BGPPaths); ok {
+		resp.Parsed = bp
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// BGPLargeCommunity executes the bgp.largecommunity command sequence against the requested router.
+func (s *LookingGlassService) BGPLargeCommunity(ctx context.Context, req *pb.BGPLargeCommunityRequest) (*pb.BGPLargeCommunityResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("BGPLargeCommunity", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("BGPLargeCommunity", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	community := req.GetCommunity()
+	if community == nil {
+		logRPCError(tag, "community_nil", errs.OperationUnknown)
+		return nil, errs.OperationUnknown
+	}
+	lc := utils.SanitizeBGPLargeCommunity(
+		community.GetGlobalAdmin(),
+		community.GetLocalData1(),
+		community.GetLocalData2())
+	key := bgpLargeCommunityCacheKey(rt, lc)
+	var cached pb.BGPLargeCommunityResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+
+	// Try BMP first
+	if bmp.IsBMPActive(ctx, rpcCacheClient, ri.Config.Name) {
+		routes, err := bmp.FindBMPRoutesByLargeCommunity(ctx, rpcCacheClient, ri.Config.Name, lc)
+		if err != nil {
+			logRPCError(tag, "bgp_largecommunity_bmp_get", err)
+			return nil, connect.NewError(connect.CodeInternal, "BMP datastore lookup failed")
+		}
+		pbPaths := bmpRoutesToProto(routes)
+		resp := &pb.BGPLargeCommunityResponse{
+			Result:    []byte("Served from stateless BMP Redis store\n"),
+			Timestamp: nowPB(),
+			Parsed: &pb.BGPPaths{
+				Paths: pbPaths,
+			},
+			ParserKind:  pb.ParserKind_PARSER_KIND_BUILTIN,
+			ParseStatus: pb.ParseStatus_PARSE_STATUS_OK,
+		}
+		rpcCacheSet(ctx, key, resp)
+		logRPCOK(tag, start, resp.Result, parse.Result{Kind: pb.ParserKind_PARSER_KIND_BUILTIN, Status: pb.ParseStatus_PARSE_STATUS_OK})
+		return resp, nil
+	}
+
+	ret, err := ri.BGPLargeCommunity(ctx, lc)
+	if err != nil {
+		logRPCError(tag, "bgp_largecommunity_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpBGPLargeCommunity, raw)
+	resp := &pb.BGPLargeCommunityResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if bp, ok := pr.Payload.(*pb.BGPPaths); ok {
+		resp.Parsed = bp
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}
+
+// BGPASPath executes the bgp.aspath command sequence against the requested router.
+func (s *LookingGlassService) BGPASPath(ctx context.Context, req *pb.BGPASPathRequest) (*pb.BGPASPathResponse, error) {
+	rt := req.GetRouterId()
+	ri, ok := s.rts.GetByID(rt)
+	if !ok {
+		logRPCError(rpcLogTag("BGPASPath", rt, nil), "router_lookup", errs.UnknownRouter)
+		return nil, errs.UnknownRouter
+	}
+	tag := rpcLogTag("BGPASPath", rt, ri)
+	start := time.Now()
+	logRPCStart(tag)
+	aspath, err := utils.SanitizeASPathRegex(req.GetPattern())
+	if err != nil {
+		logRPCError(tag, "sanitize_aspath", err)
+		return nil, err
+	}
+	key := bgpASPathCacheKey(rt, aspath)
+	var cached pb.BGPASPathResponse
+	if rpcCacheGet(ctx, key, &cached) {
+		markCacheHit(ctx)
+		logRPCOK(tag, start, cached.GetResult(), parse.Result{Kind: cached.GetParserKind(), Status: cached.GetParseStatus()})
+		return &cached, nil
+	}
+
+	// Try BMP first
+	if bmp.IsBMPActive(ctx, rpcCacheClient, ri.Config.Name) {
+		routes, err := bmp.FindBMPRoutesByASPath(ctx, rpcCacheClient, ri.Config.Name, aspath)
+		if err != nil {
+			logRPCError(tag, "bgp_aspath_bmp_get", err)
+			return nil, connect.NewError(connect.CodeInternal, "BMP datastore lookup failed")
+		}
+		pbPaths := bmpRoutesToProto(routes)
+		resp := &pb.BGPASPathResponse{
+			Result:    []byte("Served from stateless BMP Redis store\n"),
+			Timestamp: nowPB(),
+			Parsed: &pb.BGPPaths{
+				Paths: pbPaths,
+			},
+			ParserKind:  pb.ParserKind_PARSER_KIND_BUILTIN,
+			ParseStatus: pb.ParseStatus_PARSE_STATUS_OK,
+		}
+		rpcCacheSet(ctx, key, resp)
+		logRPCOK(tag, start, resp.Result, parse.Result{Kind: pb.ParserKind_PARSER_KIND_BUILTIN, Status: pb.ParseStatus_PARSE_STATUS_OK})
+		return resp, nil
+	}
+
+	ret, err := ri.BGPASPath(ctx, aspath)
+	if err != nil {
+		logRPCError(tag, "bgp_aspath_exec", err)
+		return nil, execError(err)
+	}
+	raw := joinSSH(ret)
+	pr := runParser(ri, parse.OpBGPASPath, raw)
+	resp := &pb.BGPASPathResponse{
+		Result:      raw,
+		Timestamp:   nowPB(),
+		ParserKind:  pr.Kind,
+		ParseStatus: pr.Status,
+	}
+	if bp, ok := pr.Payload.(*pb.BGPPaths); ok {
+		resp.Parsed = bp
+	}
+	rpcCacheSet(ctx, key, resp)
+	logRPCOK(tag, start, raw, pr)
+	return resp, nil
+}

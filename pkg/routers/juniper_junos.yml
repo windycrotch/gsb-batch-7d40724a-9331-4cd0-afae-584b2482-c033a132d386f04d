@@ -1,0 +1,75 @@
+name: juniper_junos
+
+ping:
+    ipv4:
+        - ping {{.IP.IP}} source {{.Cfg.Source4.IP}} count 5 rapid routing-instance {{.Cfg.VRF}}
+    ipv6:
+        - ping {{.IP.IP}} source {{.Cfg.Source6.IP}} count 5 rapid routing-instance {{.Cfg.VRF}}
+
+traceroute:
+    ipv4:
+        - traceroute {{.IP.IP}} source {{.Cfg.Source4.IP}} routing-instance {{.Cfg.VRF}}
+    ipv6:
+        - traceroute {{.IP.IP}} source {{.Cfg.Source6.IP}} routing-instance {{.Cfg.VRF}}
+
+bgp:
+    summary:
+        - show bgp summary instance {{.Cfg.VRF}}
+    route:
+        - 'show route protocol bgp {{.IP.IP}} table {{.Cfg.VRF}}.{{if eq .IP.Family "ipv4"}}inet{{else}}inet6{{end}}.0 detail'
+    community:
+        - show route protocol bgp community {{.Community}} table {{.Cfg.VRF}}.inet.0 detail
+        - show route protocol bgp community {{.Community}} table {{.Cfg.VRF}}.inet6.0 detail
+    largecommunity:
+        - show route protocol bgp large-community {{.LargeCommunity}} table {{.Cfg.VRF}}.inet.0 detail
+        - show route protocol bgp large-community {{.LargeCommunity}} table {{.Cfg.VRF}}.inet6.0 detail
+    aspath:
+        - show route protocol bgp aspath-regex "{{.ASPath}}" table {{.Cfg.VRF}}.inet.0 detail
+        - show route protocol bgp aspath-regex "{{.ASPath}}" table {{.Cfg.VRF}}.inet6.0 detail
+    peer_routes:
+        received:
+            - show route receive-protocol bgp {{.PeerIP}}
+        accepted:
+            ipv4:
+                - show route protocol bgp neighbor {{.PeerIP}} table {{.Cfg.VRF}}.inet.0 detail
+            ipv6:
+                - show route protocol bgp neighbor {{.PeerIP}} table {{.Cfg.VRF}}.inet6.0 detail
+        rejected:
+            - show route receive-protocol bgp {{.PeerIP}} filtered
+        advertised:
+            - show route advertising-protocol bgp {{.PeerIP}}
+
+parsers:
+    ping:
+        kind: textfsm
+        template: juniper_junos_ping
+    traceroute:
+        kind: textfsm
+        template: juniper_junos_traceroute
+    bgp.summary:
+        kind: textfsm
+        template: juniper_junos_show_bgp_summary
+    bgp.route:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.community:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.largecommunity:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.aspath:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.peer_routes.received:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.peer_routes.accepted:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.peer_routes.rejected:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp
+    bgp.peer_routes.advertised:
+        kind: textfsm
+        template: juniper_junos_show_route_bgp

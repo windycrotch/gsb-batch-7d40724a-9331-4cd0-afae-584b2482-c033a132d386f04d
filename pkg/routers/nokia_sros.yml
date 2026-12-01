@@ -1,0 +1,69 @@
+name: nokia_sros
+
+ping:
+    ipv4:
+        - ping {{.IP.IP}} source {{.Cfg.Source4.IP}} count 5 router {{.Cfg.VRF}}
+    ipv6:
+        - ping {{.IP.IP}} source {{.Cfg.Source6.IP}} count 5 router {{.Cfg.VRF}}
+
+traceroute:
+    ipv4:
+        - traceroute {{.IP.IP}} source {{.Cfg.Source4.IP}} router {{.Cfg.VRF}}
+    ipv6:
+        - traceroute {{.IP.IP}} source {{.Cfg.Source6.IP}} router {{.Cfg.VRF}}
+
+bgp:
+    summary:
+        - show router {{.Cfg.VRF}} bgp summary
+    route:
+        - show router {{.Cfg.VRF}} bgp routes {{.IP.IP}} hunt
+    community:
+        - show router {{.Cfg.VRF}} bgp routes community {{.Community}} detail
+    largecommunity:
+        - show router {{.Cfg.VRF}} bgp routes community large:{{.LargeCommunity}} detail
+    aspath:
+        - show router {{.Cfg.VRF}} bgp routes aspath-regex "{{.ASPath}}" detail
+    peer_routes:
+        received:
+            - show router {{.Cfg.VRF}} bgp routes neighbor {{.PeerIP}} received hunt
+        accepted:
+            - show router {{.Cfg.VRF}} bgp routes neighbor {{.PeerIP}} hunt
+        rejected:
+            - show router {{.Cfg.VRF}} bgp routes neighbor {{.PeerIP}} rejected hunt
+        advertised:
+            - show router {{.Cfg.VRF}} bgp routes neighbor {{.PeerIP}} advertised hunt
+
+parsers:
+    ping:
+        kind: textfsm
+        template: nokia_sros_ping
+    traceroute:
+        kind: textfsm
+        template: nokia_sros_traceroute
+    bgp.summary:
+        kind: textfsm
+        template: nokia_sros_show_bgp_summary
+    bgp.route:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.community:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.largecommunity:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.aspath:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.peer_routes.received:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.peer_routes.accepted:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.peer_routes.rejected:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
+    bgp.peer_routes.advertised:
+        kind: textfsm
+        template: nokia_sros_show_bgp_routes
