@@ -35,11 +35,15 @@ func (s *SessionHandler) HandleEvent(sessionEvt server.SessionEvent) {
 
 	case *server.SessionEndedEvent:
 		s.world.RemoveSession(sid)
-		p := s.players[sid]
-		if e, ok := s.world.TryGetEntityByPlayerId(p.player.id); ok {
-			s.world.RemoveEntity(e.id)
+		if p, ok := s.players[sid]; ok && p != nil && p.player != nil {
+			// Removing the entity also purges any combat/casting list entries
+			// and clears the in-progress cast, so a cast started in this
+			// session can never carry over into a reconnecting session.
+			if e, ok := s.world.TryGetEntityByPlayerId(p.player.id); ok {
+				s.world.RemoveEntity(e.id)
+			}
+			delete(s.players, sid)
 		}
-		delete(s.players, sid)
 		log.Printf("session %d disconnected", sid)
 
 	case *server.ClientInputEvent:

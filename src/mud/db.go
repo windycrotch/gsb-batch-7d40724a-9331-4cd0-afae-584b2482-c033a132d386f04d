@@ -13,6 +13,7 @@ const PlayersDirectory = "players"
 type Database interface {
 	DoesPlayerExist(id string) bool
 	SavePlayer(id string, data *PlayerCharacterData) error
+	SavePlayerBytes(id string, data []byte) error
 	LoadPlayer(id string) (*PlayerCharacterData, error)
 }
 
@@ -33,15 +34,18 @@ func (db *FileSystemDatabase) DoesPlayerExist(id string) bool {
 }
 
 func (db *FileSystemDatabase) SavePlayer(id string, data *PlayerCharacterData) error {
-	id = strings.ToLower(id)
-
 	jsonData, err := json.MarshalIndent(data, "", " ")
 	if err != nil {
 		return err
 	}
+	return db.SavePlayerBytes(id, jsonData)
+}
+
+func (db *FileSystemDatabase) SavePlayerBytes(id string, jsonData []byte) error {
+	id = strings.ToLower(id)
 
 	filePath := db.getPlayerFilePath(id)
-	err = os.WriteFile(filePath, jsonData, 0644)
+	err := os.WriteFile(filePath, jsonData, 0644)
 	if err != nil {
 		return err
 	}

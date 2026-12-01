@@ -84,27 +84,28 @@ type EntityContainer interface {
 type EntityList []*Entity
 
 type Entity struct {
-	id            EntityId
-	cfg           *EntityConfig
-	data          *EntityData
-	player        *Player
-	job           *Job    // Data about current job class
-	skills        *Skills // Data about learned skills and skill usage
-	stats         *Stats
-	combat        *CombatData // If in combat, data about current encounter
-	tookDamage    bool
-	position      Position
-	inventory     ItemList
-	equipped      map[EquipSlot]*Item
-	entityFlags   EntityFlagMask
-	statusEffects *StatusEffects
+	id             EntityId
+	cfg            *EntityConfig
+	data           *EntityData
+	player         *Player
+	job            *Job    // Data about current job class
+	skills         *Skills // Data about learned skills and skill usage
+	stats          *Stats
+	combat         *CombatData // If in combat, data about current encounter
+	tookDamage     bool
+	position       Position
+	inventory      ItemList
+	equipped       map[EquipSlot]*Item
+	entityFlags    EntityFlagMask
+	statusEffects  *StatusEffects
+	nextPoisonTick utils.Seconds // World time of the next poison damage tick
 }
 
 func NewEntity(cfg *EntityConfig) *Entity {
 	entityIdCounter++
 	eid := entityIdCounter
 	data := newEntityData(cfg)
-	return &Entity{eid, cfg, data, nil, nil, newSkills(data.Skills), newStats(cfg.Stats, data.Stats), nil, false, Pos_Standing, make(ItemList, 0), make(map[EquipSlot]*Item), cfg.Flags, newStatusEffects()}
+	return &Entity{eid, cfg, data, nil, nil, newSkills(data.Skills), newStats(cfg.Stats, data.Stats), nil, false, Pos_Standing, make(ItemList, 0), make(map[EquipSlot]*Item), cfg.Flags, newStatusEffects(), poisonTickInterval}
 }
 
 func (e *Entity) SetData(data *EntityData, w *World) {
@@ -116,8 +117,21 @@ func (e *Entity) SetData(data *EntityData, w *World) {
 		e.data.Statuses = make(StatusDataMap)
 	}
 	for statusType, sData := range e.data.Statuses {
+		// Never resurrect an effect whose duration already elapsed; without
+		// this a non-positive duration would be loaded back as permanent.
+		if sData == nil || sData.Duration <= 0 {
+			delete(e.data.Statuses, statusType)
+			continue
+		}
 		statusEffect := newStatusEffect(statusType, sData.Duration)
-		e.statusEffects.statusEffects = append(e.statusEffects.statusEffects, statusEffect)
+		if statusEffect != nil {
+			e.statusEffects.statusEffects = append(e.statusEffects.statusEffects, statusEffect)
+		} else {
+			delete(e.data.Statuses, statusType)
+		}
+	}
+	if e.HasStatusEffect(StatusType_Poison) {
+		e.nextPoisonTick = poisonTickInterval
 	}
 	e.updateStatusEffectsMask()
 
@@ -353,6 +367,9 @@ func (e *Entity) AddStatusEffect(statusType StatusEffectMask, duration utils.Sec
 					s.data.Duration = utils.Seconds(math.Max(float64(s.data.Duration), float64(duration)))
 				}
 			}
+			if statusType == StatusType_Poison {
+				e.nextPoisonTick = poisonTickInterval
+			}
 			return false
 		}
 	}
@@ -363,6 +380,9 @@ func (e *Entity) AddStatusEffect(statusType StatusEffectMask, duration utils.Sec
 		e.data.Statuses[statusType] = statusEffect.data
 	}
 	e.statusEffects.statusEffects = append(e.statusEffects.statusEffects, statusEffect)
+	if statusType == StatusType_Poison {
+		e.nextPoisonTick = poisonTickInterval
+	}
 	if statusEffect.cfg.EntityFlags != 0 {
 		e.updateEntityFlagsMask()
 	}

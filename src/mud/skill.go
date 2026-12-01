@@ -198,13 +198,15 @@ func (s *Skills) LevelUp(key string) {
 	ls.Level++
 }
 
+var castIdCounter CastId = 0
+
 type CastingList struct {
 	utils.List[*Entity]
 }
 
 func (c *CastingList) StartCasting(e *Entity, time utils.Seconds, target *Entity, skill *SkillConfig, level int) bool {
-	// Already casting!
-	// TODO: SKILL: Support cancelation
+	// Already casting! A new skill must be explicitly rejected rather than
+	// queued or overwriting the in-progress cast.
 	if e.skills.casting != nil {
 		return false
 	}
@@ -214,9 +216,14 @@ func (c *CastingList) StartCasting(e *Entity, time utils.Seconds, target *Entity
 		return false
 	}
 
+	// Defensive: an entity must never have more than one entry in the
+	// global casting list. Drop a stale entry before adding a new one.
+	c.Remove(e)
+
 	// Add to cast list
+	castIdCounter++
 	castTime := utils.Seconds(calculateCastTime(e.stats, skill.CastTime(level)))
-	e.skills.casting = &CastingData{e.data.RoomId, target, skill, level, time + castTime}
+	e.skills.casting = &CastingData{castIdCounter, e.data.RoomId, target, skill, level, time + castTime}
 	c.AddBack(e)
 
 	return true
@@ -224,13 +231,19 @@ func (c *CastingList) StartCasting(e *Entity, time utils.Seconds, target *Entity
 
 func (c *CastingList) EndCasting(e *Entity) {
 	if e.skills.casting == nil {
+		// Defensive: make sure no stale list entry lingers for an entity
+		// whose casting state was already cleared (e.g. on death/removal).
+		c.Remove(e)
 		return
 	}
 	c.Remove(e)
 	e.skills.casting = nil
 }
 
+type CastId int64
+
 type CastingData struct {
+	castId   CastId        // Unique id for this cast, used to ensure a cast settles at most once
 	roomId   RoomId        // Id of room where entity began casting
 	target   *Entity       // Current skill target (if any)
 	skill    *SkillConfig  // Current skill being cast
@@ -238,8 +251,29 @@ type CastingData struct {
 	castTime utils.Seconds // Timestamp when skill will be done casting
 }
 
+// Valid reports whether the in-progress cast can still be settled by the
+// current frame. The caster must be alive, conscious and in the room where
+// the cast began. A dead, departed or missing target invalidates targeted
+// casts so they can no longer deal damage.
 func (c *CastingData) Valid(e *Entity) bool {
-	return c != nil && e.stats.Condition() > Cnd_Stunned && e.data.RoomId == c.roomId
+	if c == nil || e == nil {
+		return false
+	}
+	if e.stats.Condition() <= Cnd_Stunned {
+		return false
+	}
+	if e.data.RoomId == InvalidId || e.data.RoomId != c.roomId {
+		return false
+	}
+	if c.target != nil {
+		if c.target.data.RoomId == InvalidId || c.target.data.RoomId != c.roomId {
+			return false
+		}
+		if c.target.stats.Condition() == Cnd_Dead {
+			return false
+		}
+	}
+	return true
 }
 
 type SkillTriggerConfig struct {
@@ -256,9 +290,9 @@ func performSkill(e *Entity, w *World, target *Entity, skill *SkillConfig, level
 		return
 	}
 
-	// Already casting something
+	// Already casting something -- reject explicitly, never queue or overwrite.
 	if e.skills.casting != nil {
-		Write("You're kind of busy casting something else!").ToPlayer(e).Send()
+		Write("You're already casting a spell! Wait for it to finish or be interrupted first.").ToPlayer(e).Send()
 		return
 	}
 
@@ -310,31 +344,85 @@ func castSkill(skill *SkillConfig, e *Entity, w *World, target *Entity, level in
 }
 
 func getSkillTargets(skill *SkillConfig, e *Entity, w *World, target *Entity) []*Entity {
-	targets := []*Entity{target}
 	switch skill.TargetType {
 	case SkillTargetType_Self:
 		return []*Entity{e}
 	case SkillTargetType_All_Enemies:
-		targets = make([]*Entity, 0)
+		// AOE: collect every valid enemy currently in the caster's room.
+		targets := make([]*Entity, 0)
 		r := w.rooms[e.data.RoomId]
+		if r == nil {
+			return targets
+		}
 		for _, e2 := range r.entities {
+			if isInvalidSkillTarget(e, e2) {
+				continue
+			}
 			if e.IsEnemyOf(e2) {
 				targets = append(targets, e2)
 			}
 		}
+		return targets
 	}
-	return targets
+
+	// Single target: a target that has died or left the room is not a target.
+	if isInvalidSkillTarget(e, target) {
+		return []*Entity{}
+	}
+	return []*Entity{target}
 }
 
+// isInvalidSkillTarget reports whether a skill must not settle against tgt:
+// nil, removed from the world, in another room, or already dead.
+func isInvalidSkillTarget(e *Entity, tgt *Entity) bool {
+	if tgt == nil || e == nil {
+		return true
+	}
+	if tgt.stats.Condition() == Cnd_Dead {
+		return true
+	}
+	if tgt.data.RoomId == InvalidId || e.data.RoomId == InvalidId {
+		return true
+	}
+	return tgt.data.RoomId != e.data.RoomId
+}
+
+// interruptSkill aborts an in-progress cast because the caster took damage and
+// lost concentration. Entities flagged Uninterruptable keep their cast.
+// No SP is charged for an interrupted cast.
 func interruptSkill(e *Entity, w *World) {
-	if e.skills.casting == nil {
+	if e.skills == nil || e.skills.casting == nil {
 		return
 	}
 	if e.entityFlags.Has(EFlag_Uninterruptable) {
 		return
 	}
-	w.casting.EndCasting(e)
+	cancelCast(e, w)
+}
 
+// cancelInvalidCast forcibly aborts a cast that is no longer structurally
+// valid: the caster died/left the room, or the target died or left the room.
+// These conditions cannot be resisted by the Uninterruptable flag, otherwise
+// the cast entry would linger in the global list and stall forever.
+func cancelInvalidCast(e *Entity, w *World, casting *CastingData) {
+	if e.skills == nil || e.skills.casting == nil {
+		// Defensive: purge a stale list entry even without per-entity state.
+		w.casting.Remove(e)
+		return
+	}
+	// A still-conscious caster present in the world fizzles for a structural
+	// reason; a dead/removed entity needs no player-facing message.
+	conscious := e.stats.Condition() > Cnd_Stunned && e.data.RoomId != InvalidId
+	cancelCast(e, w)
+	if conscious {
+		Write("Your spell fizzles!").ToPlayer(e).Colorized(Color_Negative).Send()
+	}
+}
+
+// cancelCast detaches the entity from the global casting list and clears its
+// in-progress cast. It never charges SP.
+func cancelCast(e *Entity, w *World) {
+	w.casting.EndCasting(e)
 	Write("You lose your concentration!").ToPlayer(e).Colorized(Color_Negative).Send()
 	Write("%s loses their concentration!", ObservableNameCap(e)).ToEntityRoom(w, e).Ignore(e).Send()
 }

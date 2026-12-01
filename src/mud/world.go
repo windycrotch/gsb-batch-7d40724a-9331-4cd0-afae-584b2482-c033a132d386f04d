@@ -1,6 +1,7 @@
 package mud
 
 import (
+	"encoding/json"
 	"log"
 	"strings"
 	"time"
@@ -120,7 +121,8 @@ func (w *World) TryLoadPlayerCharacter(name string, player *Player) (*Entity, er
 	e.stats.Add(Stat_SP, int(timeSinceSave.Minutes()*float64(spPerMin)))
 	e.stats.Add(Stat_Mov, int(timeSinceSave.Minutes()*float64(movPerMin)))
 
-	// Update status effect durations
+	// Update status effect durations and drop any that elapsed while the
+	// character was logged out, so an expired poison/blind never comes back.
 	for statusType, se := range e.data.Statuses {
 		se.Duration -= utils.Seconds(timeSinceSave.Seconds())
 		if se.Duration <= 0 {
@@ -142,14 +144,19 @@ func (w *World) SavePlayerCharacter(pid PlayerId) {
 	e.player.data.LastSavedAt = time.Now().UTC()
 	e.player.saveRequested = false
 
-	data := &PlayerCharacterData{e.player.data, e.data}
+	// Serialize on the game thread so the background writer never touches
+	// entity data that the loop may concurrently mutate.
+	name := e.GetName()
+	jsonData, err := json.MarshalIndent(&PlayerCharacterData{e.player.data, e.data}, "", " ")
+	if err != nil {
+		log.Printf("error serializing player %v -- %v", name, err)
+		return
+	}
 	go func() {
-		err := w.db.SavePlayer(e.GetName(), data)
-		if err != nil {
-			log.Printf("error saving player %v -- %v", e.GetName(), err)
+		if err := w.db.SavePlayerBytes(name, jsonData); err != nil {
+			log.Printf("error saving player %v -- %v", name, err)
 		} else {
-
-			log.Printf("saved player %v", e.GetName())
+			log.Printf("saved player %v", name)
 		}
 	}()
 }
@@ -199,11 +206,25 @@ func (w *World) RemoveEntity(eid EntityId) {
 		return
 	}
 
+	// Remove from the global per-frame combat and casting lists and clear
+	// their per-entity state. Without this, a dead, logged-out or
+	// disconnected entity keeps being processed by later frames, and a cast
+	// started in an old session can settle against a new one.
+	if e.skills != nil && e.skills.casting != nil {
+		w.casting.Remove(e)
+		e.skills.casting = nil
+	}
+	if e.combat != nil {
+		w.inCombat.Remove(e)
+		e.combat = nil
+	}
+
 	r := w.rooms[e.data.RoomId]
-	r.RemoveEntity(e)
+	if r != nil {
+		r.RemoveEntity(e)
+	}
 	delete(w.entities, eid)
 
-	e.combat = nil
 	e.data.RoomId = InvalidId
 
 	if e.player != nil && e.stats.Condition() != Cnd_Dead {

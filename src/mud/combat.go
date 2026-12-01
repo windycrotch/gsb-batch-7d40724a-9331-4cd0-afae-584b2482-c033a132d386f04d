@@ -106,6 +106,9 @@ func (c *CombatList) StartCombat(e *Entity, tgt *Entity, distance float64) bool 
 
 func (c *CombatList) EndCombat(e *Entity) {
 	if e.combat == nil {
+		// Defensive: purge any stale list entry whose combat state was
+		// already cleared (e.g. on death or entity removal).
+		c.Remove(e)
 		return
 	}
 	c.Remove(e)
@@ -483,8 +486,13 @@ func die(tgt *Entity, w *World, killer *Entity) {
 	}
 
 	if tgt.player != nil {
-		// Clear temp status effects
+		// Clear all temporary status effects on death, both the persisted
+		// status map and the in-memory effect list/mask, so a relog never
+		// resurrects an expired poison/blind and no dead entity keeps ticking.
 		tgt.data.Statuses = make(StatusDataMap)
+		tgt.statusEffects.statusEffects = make([]*StatusEffect, 0)
+		tgt.statusEffects.mask = 0
+		tgt.updateEntityFlagsMask()
 
 		// Save player
 		w.SavePlayerCharacter(tgt.player.id)

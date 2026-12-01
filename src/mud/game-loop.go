@@ -112,27 +112,46 @@ func zoneSpawnersSystem(w *World, dt utils.Seconds) {
 	}
 }
 
+const poisonTickInterval utils.Seconds = 3
+
 func statusEffectsSystem(w *World, dt utils.Seconds) {
 	for _, e := range w.entities {
 		if e.statusEffects.mask == 0 {
 			continue
 		}
 
-		// Apply status effects
-		if e.HasStatusEffect(StatusType_Poison) && int(w.time)%3 == 0 {
-			poisonDam := utils.MaxInt(1, e.stats.Get(Stat_MaxHP)/10)
-			applyDamage(e, w, e, poisonDam, DamCtx_Poison, 0, false, "", "")
+		// Apply poison damage on a per-entity interval so ticks are not
+		// skipped or duplicated by frame-time drift.
+		if e.HasStatusEffect(StatusType_Poison) {
+			e.nextPoisonTick -= dt
+			if e.nextPoisonTick <= 0 {
+				e.nextPoisonTick = poisonTickInterval
+				if e.stats.Condition() != Cnd_Dead {
+					poisonDam := utils.MaxInt(1, e.stats.Get(Stat_MaxHP)/10)
+					applyDamage(e, w, e, poisonDam, DamCtx_Poison, 0, false, "", "")
+				}
+			}
 		}
 
-		// Decrease status timers
+		// Decrease status timers and collect effects whose duration elapsed.
+		// Removal happens after the pass so mutating the slice during
+		// iteration can never skip an effect.
+		var expired []StatusEffectMask
 		for _, s := range e.statusEffects.statusEffects {
 			if s.data == nil {
 				continue
 			}
 			s.data.Duration -= dt
 			if s.data.Duration <= 0 {
-				performRemoveStatusEffect(e, w, s.statusType, false)
+				expired = append(expired, s.statusType)
 			}
+		}
+
+		// Expired effects are removed for real -- both the in-memory effect
+		// and the persisted status map entry -- so nothing lingers into the
+		// character save or resurfaces after relog.
+		for _, statusType := range expired {
+			performRemoveStatusEffect(e, w, statusType, false)
 		}
 	}
 }
@@ -378,38 +397,75 @@ func castSystem(w *World, dt utils.Seconds) {
 		e := i.Value
 		i = i.Next
 
-		// Pre attack cleanup
 		skills := e.skills
-		if !skills.casting.Valid(e) {
-			interruptSkill(e, w)
+
+		// Pre-attack cleanup: drop stale entries and interrupt invalid casts.
+		if skills == nil || skills.casting == nil {
+			w.casting.Remove(e)
+			continue
+		}
+		casting := skills.casting
+		if !casting.Valid(e) {
+			// Structural invalidation (caster left the room, died/was
+			// removed, or the target died or left the room) always cancels
+			// the cast, even for an Uninterruptable entity.
+			cancelInvalidCast(e, w, casting)
 			continue
 		}
 
-		// Handle attack
-		if w.time >= skills.casting.castTime {
-			castSkill(skills.casting.skill, e, w, skills.casting.target, skills.casting.level)
-			w.casting.EndCasting(e)
+		// Not ready yet.
+		if w.time < casting.castTime {
+			continue
 		}
+
+		// Snapshot the cast data and detach the entity from the global casting
+		// list BEFORE settling. Any re-entrant damage/death/move triggered by
+		// the cast script therefore cannot settle this cast a second time.
+		castId := casting.castId
+		skill, target, level := casting.skill, casting.target, casting.level
+		w.casting.Remove(e)
+		if e.skills.casting == nil || e.skills.casting.castId != castId {
+			// The cast was interrupted or superseded between the validity check
+			// and settlement. Do not settle.
+			continue
+		}
+		e.skills.casting = nil
+
+		// Final validation at the moment of settlement: the target must still
+		// be alive and present in the caster's room, otherwise the spell fizzles
+		// and deals no damage.
+		if target != nil && (target.stats.Condition() == Cnd_Dead ||
+			target.data.RoomId == InvalidId || target.data.RoomId != e.data.RoomId) {
+			Write("Your spell fizzles -- your target is no longer here!").ToPlayer(e).Send()
+			continue
+		}
+
+		castSkill(skill, e, w, target, level)
 	}
 }
 
 func combatSystem(w *World, dt utils.Seconds) {
 	for i := w.inCombat.Head; i != nil; {
 		e := i.Value
+		i = i.Next
 
-		// Pre attack cleanup
+		// Pre attack cleanup: an entity whose combat state was cleared
+		// (death, removal, disconnect) must be dropped from the global list
+		// so later frames never process it again.
+		if e.combat == nil {
+			w.inCombat.Remove(e)
+			continue
+		}
 		if !e.combat.Valid(e) {
-			i = i.Next
 			w.inCombat.EndCombat(e)
 			continue
 		}
 
 		// Handle attack
 		runCombatLogic(e, w, e.combat.target, dt)
-		i = i.Next
 
 		// Post attack cleanup
-		if !e.combat.Valid(e) {
+		if e.combat == nil || !e.combat.Valid(e) {
 			w.inCombat.EndCombat(e)
 		}
 	}
