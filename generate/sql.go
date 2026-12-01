@@ -2,6 +2,7 @@ package generate
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -14,16 +15,17 @@ type Column struct {
 	Final bool // utility flag for setting types, finalized when type is known
 }
 
-// GenerateCreateDDL creates CREATE statements based on the tableName and the columns.
+// GenerateCreateDDL creates CREATE statements based on the tableName and the
+// columns. It uses CREATE TABLE IF NOT EXISTS so retries and restarts never
+// drop rows that were already written. Columns are sorted by name to keep the
+// schema deterministic across runs.
 func GenerateCreateDDL(tableName string, cols map[string]cty.Value) (string, error) {
 	columns, err := GenerateColumns(cols)
 	if err != nil {
 		return "", err
 	}
 
-	ddl := fmt.Sprintf("DROP TABLE IF EXISTS %s;\n", tableName)
-
-	ddl += fmt.Sprintf("CREATE TABLE %s (\n\tid SERIAL PRIMARY KEY,\n", tableName)
+	ddl := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (\n\tid SERIAL PRIMARY KEY,\n", tableName)
 	for _, col := range columns {
 		ddl += fmt.Sprintf("\t%s %s,\n", col.Name, col.Type)
 	}
@@ -35,14 +37,21 @@ func GenerateCreateDDL(tableName string, cols map[string]cty.Value) (string, err
 }
 
 // GenerateInsertSQL generates INSERT statements based on the tableName and the
-// toInsert values.
+// toInsert values. Columns are sorted so the statement text is deterministic
+// for a given row regardless of map iteration order.
 func GenerateInsertSQL(tableName string, toInsert map[string]string) string {
+	cols := make([]string, 0, len(toInsert))
+	for col := range toInsert {
+		cols = append(cols, col)
+	}
+	sort.Strings(cols)
+
 	columns := "("
 	values := "("
 
-	for col, val := range toInsert {
+	for _, col := range cols {
 		columns += col + ","
-		values += fmt.Sprintf("'%s',", val)
+		values += fmt.Sprintf("'%s',", toInsert[col])
 	}
 
 	columns = strings.TrimSuffix(columns, ",") + ")"
@@ -94,16 +103,20 @@ func AddColumnTypesFromABI(name string, abi abi.ABI, columns []*Column) []*Colum
 }
 
 func GenerateColumns(cols map[string]cty.Value) ([]Column, error) {
-	columns := make([]Column, len(cols))
+	names := make([]string, 0, len(cols))
+	for k := range cols {
+		names = append(names, k)
+	}
+	// Deterministic column order regardless of map iteration.
+	sort.Strings(names)
 
-	i := 0
-	for k, v := range cols {
+	columns := make([]Column, len(cols))
+	for i, k := range names {
 		columns[i] = Column{
 			Name:  k,
-			Type:  CtyToSQLType(v.Type()),
+			Type:  CtyToSQLType(cols[k].Type()),
 			Final: true,
 		}
-		i++
 	}
 
 	return columns, nil

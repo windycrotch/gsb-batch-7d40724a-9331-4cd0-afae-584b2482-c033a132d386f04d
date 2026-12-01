@@ -1,6 +1,10 @@
 package types
 
-import "github.com/ethereum/go-ethereum/common"
+import (
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+)
 
 type Chain string
 
@@ -15,7 +19,13 @@ const (
 
 // Main program options, provided as cli arguments
 type ApolloOpts struct {
-	Realtime   bool
+	// Realtime runs only the live subscription / polling loop, without
+	// any historical backfill.
+	Realtime bool
+	// Backfill runs the historical part of every query first and, once the
+	// chain head is reached, seamlessly switches to realtime. It combines
+	// historical and realtime mode.
+	Backfill   bool
 	Db         bool
 	Csv        bool
 	Stdout     bool
@@ -26,6 +36,15 @@ type ApolloOpts struct {
 	Chain      string
 	LogLevel   int
 	LogParts   int
+	// ShardRetries is the maximum amount of times a single historical
+	// shard (block range) is retried before the query fails.
+	ShardRetries int
+	// MaxReconnects is the maximum amount of times a realtime subscription
+	// is re-established after a disconnect or a node error.
+	MaxReconnects int
+	// ReconnectBackoff is the base delay between subscription reconnect
+	// attempts. It doubles on every attempt (exponential backoff).
+	ReconnectBackoff time.Duration
 }
 
 type ResultType int
@@ -53,6 +72,11 @@ type CallResult struct {
 	TxSender  common.Address
 	TxIndex   uint
 	TxHash    common.Hash
-	Inputs    map[string]any
-	Outputs   map[string]any
+	// LogIndex is the index of the log inside its block. Together with the
+	// chain, block number and transaction hash it uniquely identifies an
+	// event, which is used for de-duplicating results across retries and
+	// the backfill -> realtime switch.
+	LogIndex uint
+	Inputs   map[string]any
+	Outputs  map[string]any
 }

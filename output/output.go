@@ -5,10 +5,13 @@ import (
 	"encoding/csv"
 	"fmt"
 	"os"
+	"sort"
+	"sync"
 
 	"github.com/chainbound/apollo/db"
 	"github.com/chainbound/apollo/generate"
 	"github.com/chainbound/apollo/log"
+	"github.com/chainbound/apollo/types"
 	"github.com/rs/zerolog"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -20,16 +23,22 @@ type OutputHandler struct {
 	// tables keeps track of which tables have been created
 	tables map[string]bool
 	logger zerolog.Logger
+
+	// mu protects tables, files and seen from concurrent writers. All result
+	// handling goes through HandleResult, which holds this lock, so output
+	// stays consistent across retries and the backfill -> realtime switch.
+	mu sync.Mutex
+	// seen holds the identity keys already written per query. Re-delivered
+	// rows (shard retries, subscription catch-up overlap) are dropped here,
+	// guaranteeing every logical row is written at most once within a run.
+	seen map[string]map[string]struct{}
 }
 
 func NewOutputHandler() *OutputHandler {
-	var (
-		defaultDB *db.DB = nil
-	)
-
 	handler := &OutputHandler{
-		db:     defaultDB,
+		db:     nil,
 		tables: make(map[string]bool),
+		seen:   make(map[string]map[string]struct{}),
 		logger: log.NewLogger("output"),
 	}
 
@@ -54,7 +63,12 @@ func (o *OutputHandler) WithCsv(csv *CsvHandler) *OutputHandler {
 	return o
 }
 
-func (o OutputHandler) LogMap(m map[string]cty.Value) {
+// CsvCloser returns the CSV handler when CSV output is enabled, otherwise nil.
+func (o *OutputHandler) CsvCloser() *CsvHandler {
+	return o.csv
+}
+
+func (o *OutputHandler) LogMap(m map[string]cty.Value) {
 	fmt.Println()
 	for k, v := range convertCtyMap(m) {
 		o.logger.Info().Msg(fmt.Sprintf("%s: %s", k, v))
@@ -76,48 +90,75 @@ func convertCtyMap(m map[string]cty.Value) map[string]string {
 	return new
 }
 
-// HandleResult takes a map of the final results (from the `save` block), and writes
-// it to the preferred output options. If DB output is selected, it will create
-// the table if it doesn't exist yet. If CSV is selected, it will create the file.
-func (o OutputHandler) HandleResult(name string, res map[string]cty.Value) error {
+// ResultKey builds a stable identity key for a result. Events are uniquely
+// identified by their on-chain log position; method results by the block and
+// contract they were evaluated at. Two results with the same key represent
+// the same logical row.
+func ResultKey(res types.CallResult) string {
+	switch res.Type {
+	case types.Event, types.GlobalEvent:
+		return fmt.Sprintf("event:%s:%d:%s:%d",
+			res.ContractAddress.Hex(), res.BlockNumber, res.TxHash.Hex(), res.LogIndex)
+	default:
+		return fmt.Sprintf("method:%s:%d", res.ContractAddress.Hex(), res.BlockNumber)
+	}
+}
+
+// HandleResult takes a result and writes it to every configured output. It is
+// idempotent: a result whose identity key has already been handled for this
+// query is skipped, so shard retries and the overlapping catch-up during the
+// backfill -> realtime switch can never produce duplicate rows. Each query
+// keeps exactly one CSV file / database table with a stable, sorted column
+// order.
+func (o *OutputHandler) HandleResult(queryName string, res types.CallResult, save map[string]cty.Value) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	key := ResultKey(res)
+	if seen, ok := o.seen[queryName]; ok {
+		if _, dup := seen[key]; dup {
+			o.logger.Trace().Str("query", queryName).Str("key", key).
+				Msg("dropping duplicate result")
+			return nil
+		}
+	} else {
+		o.seen[queryName] = make(map[string]struct{})
+	}
+	o.seen[queryName][key] = struct{}{}
+
 	if o.stdout {
-		o.LogMap(res)
+		o.LogMap(save)
 	}
 
-	strRes := convertCtyMap(res)
+	strRes := convertCtyMap(save)
 
 	if o.db != nil {
-		if ok := o.tables[name]; !ok {
-			err := o.db.CreateTable(context.Background(), name, res)
-			if err != nil {
+		if ok := o.tables[queryName]; !ok {
+			if err := o.db.CreateTable(context.Background(), queryName, save); err != nil {
 				return err
 			}
-
-			o.tables[name] = true
+			o.tables[queryName] = true
 		}
 
-		if err := o.db.InsertResult(name, strRes); err != nil {
+		if err := o.db.InsertResult(queryName, strRes); err != nil {
 			return err
 		}
 	}
 
 	if o.csv != nil {
-		csv, ok := o.csv.files[name]
+		w, ok := o.csv.files[queryName]
 		if !ok {
-			err := o.csv.AddCsv(name, res)
-			if err != nil {
+			if err := o.csv.AddCsv(queryName, save); err != nil {
 				return err
 			}
-
-			csv = o.csv.files[name]
+			w = o.csv.files[queryName]
 		}
 
-		err := csv.Write(o.csv.generateCsvEntry(name, strRes))
-		if err != nil {
+		if err := w.Write(o.csv.generateCsvEntry(queryName, strRes)); err != nil {
 			return err
 		}
 
-		csv.Flush()
+		w.Flush()
 	}
 
 	return nil
@@ -128,17 +169,27 @@ type CsvHandler struct {
 	headers map[string][]string
 	// files maps queries to csv writers
 	files map[string]*csv.Writer
+	// handles keeps the open file handles so they can be closed on Close.
+	handles map[string]*os.File
+	mu      sync.Mutex
 }
 
 func NewCsvHandler() *CsvHandler {
 	return &CsvHandler{
 		headers: make(map[string][]string),
 		files:   make(map[string]*csv.Writer),
+		handles: make(map[string]*os.File),
 	}
 }
 
+// AddCsv opens (creating if needed) the query's CSV file. An existing file is
+// appended to rather than truncated, so a re-run does not destroy rows that
+// were already written. The header is only written for a fresh file, and the
+// columns are sorted for a stable, deterministic order.
 func (c *CsvHandler) AddCsv(name string, cols map[string]cty.Value) error {
-	f, err := os.Create(name + ".csv")
+	filename := name + ".csv"
+
+	f, err := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
@@ -146,16 +197,57 @@ func (c *CsvHandler) AddCsv(name string, cols map[string]cty.Value) error {
 	w := csv.NewWriter(f)
 
 	header := generate.GenerateCsvHeader(cols)
-	w.Write(header)
-	w.Flush()
+	// Stable, sorted column order.
+	sort.Strings(header)
 
+	// Only write the header when the file is empty.
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if info.Size() == 0 {
+		if err := w.Write(header); err != nil {
+			f.Close()
+			return err
+		}
+		w.Flush()
+		if err := w.Error(); err != nil {
+			f.Close()
+			return err
+		}
+	}
+
+	c.mu.Lock()
 	c.files[name] = w
 	c.headers[name] = header
+	c.handles[name] = f
+	c.mu.Unlock()
 
 	return nil
 }
 
-func (c CsvHandler) generateCsvEntry(name string, res map[string]string) []string {
+// Close flushes every writer and closes every open file.
+func (c *CsvHandler) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var firstErr error
+	for name, w := range c.files {
+		w.Flush()
+		if err := w.Error(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if f, ok := c.handles[name]; ok {
+			if err := f.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (c *CsvHandler) generateCsvEntry(name string, res map[string]string) []string {
 	header := c.headers[name]
 	entries := make([]string, len(header))
 

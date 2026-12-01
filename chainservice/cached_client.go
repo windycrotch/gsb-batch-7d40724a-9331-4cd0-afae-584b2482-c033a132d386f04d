@@ -15,6 +15,23 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// ChainClient is the subset of the go-ethereum client functionality that the
+// chainservice relies on. CachedClient implements it; tests can supply a fake.
+type ChainClient interface {
+	CallContract(ctx context.Context, msg ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
+	HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error)
+	SubscribeFilterLogs(ctx context.Context, query ethereum.FilterQuery, ch chan<- types.Log) (ethereum.Subscription, error)
+	FilterLogs(ctx context.Context, query ethereum.FilterQuery) ([]types.Log, error)
+	// SmartFilterLogs fetches logs over an explicit block range, splitting and
+	// retrying oversized/failed ranges and honoring ctx.
+	SmartFilterLogs(ctx context.Context, addresses []common.Address, topics [][]common.Hash, fromBlock, toBlock *big.Int) ([]types.Log, error)
+}
+
+// minLogChunk is the smallest block range that SmartFilterLogs will split a
+// failing request into. A single-block request that keeps failing is returned
+// as an error to the caller instead of being retried forever.
+const minLogChunk int64 = 1
+
 type CachedClient struct {
 	// client is the internal ethclient.Client
 	client *ethclient.Client
@@ -122,64 +139,105 @@ func (c *CachedClient) FilterLogs(ctx context.Context, query ethereum.FilterQuer
 	return c.client.FilterLogs(ctx, query)
 }
 
-// SmartFilterLogs splits up the range in equally large parts. It will concurrently try to get all the logs for the parts,
-// but if one fails because the response was too large, it will split them up in smaller parts and do the same thing.
-// NOTE: this is now  done serially, because when doing it concurrently on an Erigon archive node for a lot of events,
-// my (big) machine almost crashed. A reasonable improvement we can make here is to use a small amount of concurrency,
-// e.g. 2 - 4 concurrent `eth_getLogs` requests. If this fails (context timeouts), we can both increase the block range (parts)
-// and decrease the number of concurrent requests.
+// SmartFilterLogs splits up the [fromBlock, toBlock] range into roughly
+// logParts equally sized chunks and fetches the logs chunk by chunk. If a
+// chunk request fails (for example because the response is too large or the
+// node times out), the chunk is split in half and retried, recursively, down
+// to a single block. A single-block request that fails is returned as an
+// error so the caller can retry the whole shard instead of looping forever.
+//
+// Every request honors ctx: once ctx is cancelled no new requests are started
+// and the context error is returned. Results are sorted by block number,
+// transaction index and log index so the caller sees a deterministic order.
 func (c *CachedClient) SmartFilterLogs(ctx context.Context, addresses []common.Address, topics [][]common.Hash, fromBlock, toBlock *big.Int) ([]types.Log, error) {
-	var logs []types.Log
-
-	parts := int64(c.logParts)
-	from := fromBlock.Int64()
-	to := toBlock.Int64()
-
-	retry := func(parts int64) ([]types.Log, error) {
-		chunk := (to - from) / parts
-		part := 1
-		for i := from; i < to; i += chunk {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
-			defer cancel()
-			// Don't go over the end
-			if i+chunk > to {
-				chunk = to - i
-			}
-
-			res, err := c.FilterLogs(ctx, ethereum.FilterQuery{
-				Addresses: addresses,
-				Topics:    topics,
-				FromBlock: big.NewInt(i),
-				ToBlock:   big.NewInt(i + chunk),
-			})
-
-			c.logger.Debug().Int("n_logs", len(res)).Str("progress", fmt.Sprintf("%.2f%%", float64(part)/float64(parts)*100)).Msg("got logs")
-
-			if err != nil {
-				return nil, err
-			}
-
-			logs = append(logs, res...)
-			part++
-		}
-
-		return logs, nil
+	if fromBlock == nil || toBlock == nil {
+		return nil, fmt.Errorf("SmartFilterLogs requires explicit from/to blocks")
 	}
 
-	// Keep looping until we get a result. That's the only time this loop will break,
-	// otherwise it will just keep retrying by increasing the parts.
-	for {
-		c.logger.Debug().Int64("parts", parts).Msg("smart filter logs")
-		logs, err := retry(parts)
+	from := fromBlock.Int64()
+	to := toBlock.Int64()
+	if from > to {
+		return nil, nil
+	}
+
+	parts := int64(c.logParts)
+	if parts < 1 {
+		parts = 1
+	}
+
+	chunk := ((to - from) / parts) + 1
+	if chunk < minLogChunk {
+		chunk = minLogChunk
+	}
+
+	type rng struct{ from, to int64 }
+	queue := make([]rng, 0, parts)
+	for start := from; start <= to; start += chunk {
+		end := start + chunk - 1
+		if end > to {
+			end = to
+		}
+		queue = append(queue, rng{start, end})
+	}
+
+	var logs []types.Log
+
+	for len(queue) > 0 {
+		r := queue[0]
+		queue = queue[1:]
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		res, err := c.FilterLogs(reqCtx, ethereum.FilterQuery{
+			Addresses: addresses,
+			Topics:    topics,
+			FromBlock: big.NewInt(r.from),
+			ToBlock:   big.NewInt(r.to),
+		})
+		cancel()
+
 		if err != nil {
-			c.logger.Debug().Msg(err.Error())
-			parts *= 2
+			// A single-block request can't be split further: surface the
+			// error so the shard can be retried at a higher level.
+			if r.from == r.to {
+				return nil, fmt.Errorf("filtering logs for block %d: %w", r.from, err)
+			}
 
-			c.logger.Debug().Msg("failed, retrying")
+			c.logger.Debug().Int64("from", r.from).Int64("to", r.to).
+				Err(err).Msg("log request failed, splitting range in half")
 
+			mid := r.from + (r.to-r.from)/2
+			// Push the second half first so the first half is processed next.
+			queue = append([]rng{{r.from, mid}, {mid + 1, r.to}}, queue...)
 			continue
 		}
 
-		return logs, nil
+		logs = append(logs, res...)
 	}
+
+	sortLogs(logs)
+	return logs, nil
+}
+
+// sortLogs orders logs canonically: block number, transaction index, log
+// index. Equal positions keep their relative order.
+func sortLogs(logs []types.Log) {
+	for i := 1; i < len(logs); i++ {
+		for j := i; j > 0 && logLess(logs[j], logs[j-1]); j-- {
+			logs[j], logs[j-1] = logs[j-1], logs[j]
+		}
+	}
+}
+
+func logLess(a, b types.Log) bool {
+	if a.BlockNumber != b.BlockNumber {
+		return a.BlockNumber < b.BlockNumber
+	}
+	if a.TxIndex != b.TxIndex {
+		return a.TxIndex < b.TxIndex
+	}
+	return a.Index < b.Index
 }

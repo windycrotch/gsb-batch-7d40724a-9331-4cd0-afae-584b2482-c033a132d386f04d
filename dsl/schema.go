@@ -221,7 +221,7 @@ func (s DynamicSchema) Validate(opts types.ApolloOpts) error {
 	}
 
 	if hasMethods {
-		if opts.Realtime {
+		if opts.Realtime || opts.Backfill {
 			if s.BlockInterval == 0 && s.TimeInterval == 0 {
 				return ErrNoIntervalRealtime
 			}
@@ -235,7 +235,9 @@ func (s DynamicSchema) Validate(opts types.ApolloOpts) error {
 	}
 
 	if hasEvents {
-		if !opts.Realtime {
+		// Events only forbid intervals in pure historical mode: backfill and
+		// realtime modes may still define an interval for method polling.
+		if !opts.Realtime && !opts.Backfill {
 			if s.BlockInterval != 0 {
 				return ErrIntervalDefinedForHistoricalEvents
 			}

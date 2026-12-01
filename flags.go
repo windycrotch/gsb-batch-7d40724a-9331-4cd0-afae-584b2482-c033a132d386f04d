@@ -1,6 +1,8 @@
 package main
 
 import (
+	"time"
+
 	"github.com/chainbound/apollo/types"
 	"github.com/urfave/cli/v2"
 )
@@ -10,8 +12,14 @@ func BuildFlags(opts *types.ApolloOpts) []cli.Flag {
 		&cli.BoolFlag{
 			Name:        "realtime",
 			Aliases:     []string{"R"},
-			Usage:       "Run apollo in realtime",
+			Usage:       "Run apollo in realtime (subscription) mode only",
 			Destination: &opts.Realtime,
+		},
+		&cli.BoolFlag{
+			Name:        "backfill",
+			Aliases:     []string{"B"},
+			Usage:       "Backfill historical data first, then seamlessly switch to realtime",
+			Destination: &opts.Backfill,
 		},
 		&cli.BoolFlag{
 			Name:        "db",
@@ -45,6 +53,24 @@ func BuildFlags(opts *types.ApolloOpts) []cli.Flag {
 			Usage:       "Amount of parts to filter logs in",
 			Destination: &opts.LogParts,
 			Value:       50,
+		},
+		&cli.IntFlag{
+			Name:        "shard-retries",
+			Usage:       "Max retries for a single historical block-range shard before the query fails",
+			Destination: &opts.ShardRetries,
+			Value:       5,
+		},
+		&cli.IntFlag{
+			Name:        "max-reconnects",
+			Usage:       "Max realtime subscription reconnect attempts before exiting with a non-zero status",
+			Destination: &opts.MaxReconnects,
+			Value:       5,
+		},
+		&cli.DurationFlag{
+			Name:        "reconnect-backoff",
+			Usage:       "Base backoff between subscription reconnect attempts (doubles each attempt)",
+			Destination: &opts.ReconnectBackoff,
+			Value:       2 * time.Second,
 		},
 	}
 }

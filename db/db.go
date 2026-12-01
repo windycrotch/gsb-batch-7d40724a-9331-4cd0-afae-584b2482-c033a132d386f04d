@@ -74,8 +74,10 @@ func (db *DB) IsConnected() bool {
 	}
 }
 
-// CreateTable drops and creates the table with `name` if it exists, otherwise just creates it.
-// `cols` contains the results, which in this case are used to determine the types of the tables.
+// CreateTable creates the table with `name` if it does not already exist.
+// Existing tables (and their rows) are preserved across retries and restarts.
+// `cols` contains the results, which in this case are used to determine the
+// types of the tables.
 func (db DB) CreateTable(ctx context.Context, name string, cols map[string]cty.Value) error {
 	ddl, err := generate.GenerateCreateDDL(name, cols)
 	if err != nil {

@@ -60,6 +60,13 @@ func main() {
 	err := app.Run(os.Args)
 
 	if err != nil {
+		// cli.Exit errors carry their own non-zero exit code and terminate via
+		// OsExiter; any other error falls through and exits non-zero below.
+		// Fatal query errors (exhausted shard retries / reconnects) therefore
+		// terminate non-zero while results already written remain intact.
+		if _, ok := err.(cli.ExitCoder); ok {
+			cli.HandleExitCoder(err)
+		}
 		logger.Fatal().Err(err).Msg("running app")
 	}
 }
@@ -137,8 +144,17 @@ func Run(opts types.ApolloOpts) error {
 
 	defaultTimeout := time.Second * 30
 
-	service := chainservice.NewChainService(defaultTimeout, opts.RateLimit, opts.LogParts, cfg.Rpc)
-	setupCloseHandler(service)
+	service := chainservice.NewChainService(defaultTimeout, opts.RateLimit, opts.LogParts, cfg.Rpc).
+		WithShardRetries(opts.ShardRetries).
+		WithReconnects(opts.MaxReconnects, opts.ReconnectBackoff)
+
+	// Root context: cancelled on interrupt/SIGTERM. There is deliberately no
+	// timeout so long backfills can run to completion; cancellation only
+	// requests a graceful stop.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	setupCloseHandler(service, stop)
 
 	out := output.NewOutputHandler()
 
@@ -157,19 +173,16 @@ func Run(opts types.ApolloOpts) error {
 	// First check if there are any methods to be called, it might just be events
 	chainResults := make(chan types.CallResult)
 
-	// Long timeout
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
-	defer cancel()
-
-	go func() error {
-		err := service.Start(ctx, schema, opts, chainResults)
-		if err != nil {
-			return err
-		}
-
-		return nil
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- service.Start(ctx, schema, opts, chainResults)
 	}()
 
+	// Single writer: drain every query's results. The output handler is
+	// idempotent, so retries and the backfill -> realtime switch never
+	// produce duplicate rows.
+	var handlerErr error
+drain:
 	for res := range chainResults {
 		if res.Err != nil {
 			logger.Warn().Str("chain", string(res.Chain)).Msg(res.Err.Error())
@@ -178,7 +191,11 @@ func Run(opts types.ApolloOpts) error {
 
 		save, err := schema.EvalSave(service, res)
 		if err != nil {
-			return fmt.Errorf("evaluating save block: %w", err)
+			handlerErr = fmt.Errorf("evaluating save block: %w", err)
+			// Stop the service so the fan-in's shutdown branch drains the
+			// query channels instead of blocking on an unconsumed channel.
+			stop()
+			break drain
 		}
 
 		// Result got filtered out
@@ -186,24 +203,46 @@ func Run(opts types.ApolloOpts) error {
 			continue
 		}
 
-		err = out.HandleResult(res.QueryName, save)
-		if err != nil {
-			return fmt.Errorf("handling result: %w", err)
+		if err := out.HandleResult(res.QueryName, res, save); err != nil {
+			handlerErr = fmt.Errorf("handling result: %w", err)
+			stop()
+			break drain
+		}
+	}
+
+	if csv := out.CsvCloser(); csv != nil {
+		if err := csv.Close(); err != nil {
+			logger.Warn().Err(err).Msg("closing csv files")
 		}
 	}
 
 	service.DumpMetrics()
 
+	// Wait for the service to fully stop (all in-flight work drained).
+	svcErr := <-runErr
+
+	if handlerErr != nil {
+		return handlerErr
+	}
+	if svcErr != nil {
+		// Fatal query failure(s): already-written results are retained and
+		// the process exits non-zero.
+		return cli.Exit(svcErr, 1)
+	}
 	return nil
 }
 
-func setupCloseHandler(svc *chainservice.ChainService) {
-	c := make(chan os.Signal)
+// setupCloseHandler installs a second signal handler that marks the service as
+// shutting down. The context cancellation (from signal.NotifyContext) is what
+// actually stops new requests and drains in-flight work; this handler only
+// logs the event for visibility.
+func setupCloseHandler(svc *chainservice.ChainService, stop context.CancelFunc) {
+	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-c
-		logger.Warn().Msg("ctrl+c pressed, exiting...")
-		svc.DumpMetrics()
-		os.Exit(0)
+		logger.Warn().Msg("interrupt received, stopping new requests and draining in-flight results...")
+		svc.Shutdown()
+		stop()
 	}()
 }

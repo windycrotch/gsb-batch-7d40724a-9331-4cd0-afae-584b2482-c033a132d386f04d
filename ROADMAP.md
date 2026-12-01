@@ -53,7 +53,14 @@
     - [x] More schema examples
   - [x] Refactor + error handling and reliability
 
-- [ ] **v1.1.0-alpha**
+- [x] **v1.1.0-alpha**
+  - [x] Hybrid backfill -> realtime runs (`--backfill`)
+    - Historical block-range shards with per-shard retries (no full restart, no duplicate rows)
+    - Gapless, duplicate-free handoff to the realtime subscription via catch-up filtering
+    - Bounded subscription reconnects with exponential backoff, resuming from the last confirmed block
+    - Per-query goroutine/channel isolation over a shared connection and rate limiter
+    - Graceful shutdown: stop new requests, drain in-flight results
+    - Idempotent, stable-order CSV and Postgres outputs
   - [ ] Subcommand for getting ABIs from etherscan and the like
   - [ ] Custom function definitions (like #DEFINE) that can be used elsewhere. Could be useful
   	for defining a custom on-chain price method for example. It would be executed at the block

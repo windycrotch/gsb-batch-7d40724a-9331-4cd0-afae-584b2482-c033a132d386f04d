@@ -108,6 +108,54 @@ apollo --stdout
 ```
 The default mode is historical mode.
 
+#### Hybrid mode (backfill, then realtime)
+To first backfill the historical range and then seamlessly continue with a live
+subscription once the chain head is reached, use `--backfill`:
+```bash
+apollo --backfill --stdout
+```
+The historical range is fetched in fixed-size block shards. When the backfill
+reaches the chain head, apollo switches to a realtime subscription. The handoff
+is gapless and duplicate-free:
+
+* a catch-up filter covers any blocks produced between the end of the backfill
+  and the moment the subscription becomes live;
+* every written row carries a stable identity (on-chain log position for events,
+  block + contract for methods), so any overlap — from the handoff, a shard
+  retry or a reconnect — is de-duplicated before it reaches the output.
+
+**Resilience.**
+* *Shard retries:* a failing historical shard is retried independently up to
+  `--shard-retries` times. The query never restarts from the beginning and
+  already-written rows are not duplicated. Exhausting the retries fails that
+  query only, with a non-zero exit, while results already written are retained.
+* *Subscription reconnects:* if a realtime subscription disconnects or the node
+  returns an error, apollo re-filters from the last confirmed block and
+  re-subscribes, up to `--max-reconnects` attempts (with exponential backoff,
+  `--reconnect-backoff`). Exceeding the limit exits non-zero without losing the
+  results that were already saved.
+* *Query isolation:* every query runs in its own goroutine over its own
+  channel and shares the chain connection and rate limiter. One query ending or
+  failing never closes or blocks another query's channel.
+* *Graceful shutdown:* on an interrupt (`Ctrl+C` / `SIGTERM`) apollo stops
+  issuing new requests, lets in-flight requests finish and drains their results
+  to the output before exiting.
+
+Relevant flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--backfill` / `-B` | off | Backfill history first, then switch to realtime |
+| `--shard-retries` | 5 | Max retries for a single historical block-range shard |
+| `--max-reconnects` | 5 | Max realtime subscription reconnect attempts |
+| `--reconnect-backoff` | 2s | Base backoff between reconnects (doubles each attempt) |
+
+#### Outputs and retries
+Both CSV and database outputs keep exactly one file/table per query with a
+stable, sorted column order. CSV files are appended to (never truncated) and
+database tables are created with `CREATE TABLE IF NOT EXISTS`, so retries and
+restarts preserve previously written rows.
+
 ## Output
 There are 3 output options:
 * `stdout`: this will just print the results to your terminal.

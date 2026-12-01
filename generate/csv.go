@@ -1,17 +1,20 @@
 package generate
 
-import "github.com/zclconf/go-cty/cty"
+import (
+	"sort"
 
+	"github.com/zclconf/go-cty/cty"
+)
+
+// GenerateCsvHeader returns the column names for a CSV file, sorted so the
+// header order is stable and deterministic across retries and runs.
 func GenerateCsvHeader(cols map[string]cty.Value) []string {
-	columns := make([]string, len(cols))
-
-	// The only dynamic table columns are the arguments and the return values
-	i := 0
+	columns := make([]string, 0, len(cols))
 
 	for k := range cols {
-		columns[i] = k
-		i++
+		columns = append(columns, k)
 	}
 
+	sort.Strings(columns)
 	return columns
 }
