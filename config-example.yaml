@@ -1,0 +1,11 @@
+# hostPort: 8080
+# fileSystem: "./"
+# contractsDir: "./contracts"
+# database:
+#   user: root
+#   password: "password"
+#   host: localhost
+#   port: "3306"
+#   name: scribe_server_v1
+
+GIN_MODE: debug

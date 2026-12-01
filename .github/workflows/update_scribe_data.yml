@@ -1,0 +1,295 @@
+name: Update Scribe Data and Deploy to Toolforge
+
+on:
+  # Manual dispatch.
+  workflow_dispatch:
+
+  # Monthly scheduled dispatch.
+  schedule:
+    - cron: "0 0 1 * *" # run on the 1st of every month at midnight UTC
+
+# Data updates and server deploys share this group so that they never run on Toolforge at the same time.
+concurrency:
+  group: toolforge-deploy
+  cancel-in-progress: false
+
+jobs:
+  check-repository:
+    runs-on: ubuntu-latest
+    outputs:
+      is_remote_main: ${{ steps.check.outputs.is_remote_main }}
+    steps:
+      - name: Check repository
+        id: check
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "scribe-org/Scribe-Server" ]; then
+            echo "is_remote_main=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_remote_main=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::This workflow should only run in scribe-org/Scribe-Server repository."
+          fi
+  update-and-deploy:
+    needs: check-repository
+    if: needs.check-repository.outputs.is_remote_main == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180 # 3 hours timeout for large data processing
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # The migration tool is built here as Go isn't on the PATH of the tool user's shell on Toolforge.
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: "go.mod"
+
+      - name: Build the migration tool
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o migrate-scribe-data ./cmd/migrate
+          echo "✅ Built $(ls -lh migrate-scribe-data | awk '{ print $5 }') migration tool"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl git sqlite3 make libicu-dev pkg-config g++ python3-dev
+
+      - name: Make script executable
+        run: chmod +x ./update_data.sh
+
+      - name: Run update script (skips migration)
+        id: run_script
+        run: ./update_data.sh true
+
+      - name: Create deployment package
+        run: |
+          if [ ! -d "./packs/sqlite" ]; then
+            echo "❌ SQLite packs directory not found"
+            exit 1
+          fi
+
+          SQLITE_FILES=$(find ./packs/sqlite -name "*.sqlite" | wc -l)
+          if [ "$SQLITE_FILES" -eq 0 ]; then
+            echo "❌ No SQLite files found"
+            exit 1
+          fi
+
+          echo "✅ Found $SQLITE_FILES SQLite files"
+          tar -czf scribe-data-sqlite.tar.gz -C ./packs/sqlite .
+          echo "📦 Created deployment package"
+
+          # Verify the package was created and show its size.
+          if [ -f "scribe-data-sqlite.tar.gz" ]; then
+            echo "✅ Package created successfully: $(ls -lh scribe-data-sqlite.tar.gz)"
+          else
+            echo "❌ Package creation failed"
+            exit 1
+          fi
+
+          # Package the data contracts that are served by the API.
+          CONTRACT_FILES=$(find ./contracts -name "*.yaml" 2>/dev/null | wc -l)
+          if [ "$CONTRACT_FILES" -eq 0 ]; then
+            echo "❌ No data contracts found"
+            exit 1
+          fi
+
+          echo "✅ Found $CONTRACT_FILES data contracts"
+          tar -czf scribe-data-contracts.tar.gz -C ./contracts .
+          echo "✅ Contracts package created successfully: $(ls -lh scribe-data-contracts.tar.gz)"
+
+      - name: Upload SQLite files and contracts as artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: scribe-data-sqlite-${{ github.run_number }}
+          path: |
+            ./scribe-data-sqlite.tar.gz
+            ./scribe-data-contracts.tar.gz
+          retention-days: 30
+
+      - name: Debug - Check if secret exists
+        run: |
+          if [ -z "${{ secrets.TOOLFORGE_SSH_KEY }}" ]; then
+            echo "SECRET IS EMPTY OR NOT SET"
+          else
+            echo "Secret exists and has content"
+          fi
+
+      - name: Setup SSH for Toolforge deployment
+        if: success()
+        uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.TOOLFORGE_SSH_KEY }}
+
+      - name: Deploy to Toolforge
+        if: success()
+        run: |
+          ssh-keyscan -H login.toolforge.org >> ~/.ssh/known_hosts
+
+          echo "📤 Transferring packages to Toolforge..."
+          scp -o ConnectTimeout=60 ./scribe-data-sqlite.tar.gz ./scribe-data-contracts.tar.gz ./migrate-scribe-data \
+            ${{ secrets.TOOLFORGE_USER }}@login.toolforge.org:/data/project/scribe-server/
+
+          if [ $? -ne 0 ]; then
+            echo "❌ SCP file transfer failed."
+            exit 1
+          fi
+          echo "✅ Packages transferred successfully."
+
+          echo "🚀 Starting remote deployment process..."
+          ssh -o ConnectTimeout=60 \
+            ${{ secrets.TOOLFORGE_USER }}@login.toolforge.org << 'DEPLOY_SCRIPT_EOF'
+
+            # Switch to the tool user.
+            # exec replaces the login shell with the tool user's shell. Without it, the rest of the
+            # script would run as the login user after an `exit 1`, and the deployment wouldn't fail.
+            exec become scribe-server
+
+            # Running as the tool user (e.g., scribe-server).
+            # Current Directory: /data/project/scribe-server
+
+            # Move the packages into the Scribe-Server directory.
+            if [ ! -f "./scribe-data-sqlite.tar.gz" ] || [ ! -f "./scribe-data-contracts.tar.gz" ] || [ ! -f "./migrate-scribe-data" ]; then
+              echo "❌ Packages not found in project directory."
+              exit 1
+            fi
+            echo "✅ Packages verified in project directory."
+
+            mv ./scribe-data-sqlite.tar.gz ./scribe-data-contracts.tar.gz ./Scribe-Server/
+            if [ $? -ne 0 ]; then
+              echo "❌ Failed to move packages into Scribe-Server."
+              exit 1
+            fi
+
+            # Navigate into the Scribe-Server directory.
+            cd ./Scribe-Server || { echo "❌ Failed to navigate to Scribe-Server."; exit 1; }
+
+            # Create a backup of existing data.
+            if [ -d "./packs/sqlite" ]; then
+              BACKUP_NAME="sqlite.backup.$(date +%Y%m%d_%H%M%S)"
+              mv ./packs/sqlite ./packs/$BACKUP_NAME
+              echo "📦 Backed up existing data to $BACKUP_NAME"
+            fi
+
+            # Keep only the two most recent backups (newest first by their timestamp names).
+            ls -d ./packs/sqlite.backup.* 2>/dev/null | sort -r | tail -n +3 | xargs -r rm -rf
+            echo "🧹 Removed backups older than the two most recent"
+
+            # Create packs directory and extract the new data.
+            mkdir -p ./packs/sqlite
+            echo "📤 Extracting new data..."
+            tar -xzf scribe-data-sqlite.tar.gz -C ./packs/sqlite/
+
+            # Replace the data contracts that are served by the API.
+            # Note: Contracts are extracted to a new directory first so a failed extraction keeps the current ones.
+            echo "📜 Extracting new data contracts..."
+            rm -rf ./contracts.new
+            mkdir -p ./contracts.new
+            if tar -xzf scribe-data-contracts.tar.gz -C ./contracts.new/; then
+              rm -rf ./contracts
+              mv ./contracts.new ./contracts
+              echo "✅ Data contracts updated: $(ls ./contracts | tr '\n' ' ')"
+            else
+              rm -rf ./contracts.new
+              echo "⚠️ Failed to extract data contracts, keeping the current ones."
+            fi
+
+            # Install the migration tool that was built in the workflow.
+            # The uploaded file is owned by the login user, so it's copied to make the tool user its owner.
+            echo "🔄 Installing migration tool..."
+            mkdir -p ./bin
+            cp ../migrate-scribe-data ./bin/migrate-scribe-data.tmp \
+              && chmod +x ./bin/migrate-scribe-data.tmp \
+              && mv ./bin/migrate-scribe-data.tmp ./bin/migrate-scribe-data \
+              && rm ../migrate-scribe-data \
+              || { echo "❌ Failed to install migration tool."; exit 1; }
+
+            echo "🔄 Running migration tool..."
+            ./bin/migrate-scribe-data || { echo "❌ Migration failed."; exit 1; }
+
+            # Clean up the deployment packages.
+            rm ./scribe-data-sqlite.tar.gz ./scribe-data-contracts.tar.gz
+
+            echo "🎉 Deployment completed successfully!"
+
+          DEPLOY_SCRIPT_EOF
+
+      - name: Send Matrix Success Notification
+        if: success()
+        run: |
+          echo "🎉 Scribe-Data update completed. Sending report to Matrix..."
+
+          LANG_COUNT="${{ steps.run_script.outputs.LANG_COUNT }}"
+          LANG_LIST="${{ steps.run_script.outputs.LANG_LIST }}"
+          TYPES_COUNT="${{ steps.run_script.outputs.TYPES_COUNT }}"
+          TYPES_LIST="${{ steps.run_script.outputs.TYPES_LIST }}"
+          SQLITE_COUNT="${{ steps.run_script.outputs.SQLITE_COUNT }}"
+          DURATION_SECONDS="${{ steps.run_script.outputs.DURATION_SECONDS }}"
+          # An unset output expands to an empty string, which bash arithmetic
+          # would silently treat as 0 — report it as unknown instead.
+          if [ -z "$DURATION_SECONDS" ]; then
+            DURATION_FMT="unknown"
+          else
+            DURATION_FMT=$(printf '%dm %02ds' $((DURATION_SECONDS / 60)) $((DURATION_SECONDS % 60)))
+          fi
+
+          # Format lists with commas.
+          LANG_LIST_FORMATTED=$(echo "$LANG_LIST" | sed 's/ /, /g' | sed 's/"/\\"/g')
+          TYPES_LIST_FORMATTED=$(echo "$TYPES_LIST" | sed 's/ /, /g' | sed 's/"/\\"/g')
+
+          # Trigger: schedule vs manual run.
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            TRIGGERED_BY="scheduled run"
+          else
+            TRIGGERED_BY="manually by ${{ github.actor }}"
+          fi
+
+          TITLE="Toolforge Scribe-Server Update Successful! 🎉"
+          REPO="${{ github.repository }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          JSON_PAYLOAD=$(cat <<EOF
+          {
+            "msgtype": "m.text",
+            "format": "org.matrix.custom.html",
+            "body": "$TITLE - Data updated on Toolforge",
+            "formatted_body": "<h4>$TITLE</h4><p>Data fetched with Scribe-Data has been updated on Toolforge and migrated to MariaDB 🩵</p><ul><li><strong>Triggered:</strong> $TRIGGERED_BY</li><li><strong>Duration:</strong> $DURATION_FMT</li><li><strong>Languages processed:</strong> $LANG_COUNT ($LANG_LIST_FORMATTED)</li><li><strong>Data types processed:</strong> $TYPES_COUNT ($TYPES_LIST_FORMATTED)</li><li><strong>Data Generation:</strong> Completed ✅</li><li><strong>SQLite Conversion:</strong> Completed ✅</li><li><strong>Files Copied:</strong> $SQLITE_COUNT files on the server are now available for download ⬇️</li></ul><p><a href='$RUN_URL'>View Full Log</a></p>"
+          }
+          EOF
+          )
+
+          # Generate a unique transaction ID
+          TXN_ID=$(date +%s%N)
+
+          # URL-encode the room ID to handle special characters safely
+          ROOM_ID=$(python3 -c "import urllib.parse; print(urllib.parse.quote('${{ secrets.MATRIX_DATA_ROOM_ID }}'))")
+
+          curl -v --fail --show-error -X PUT "${{ secrets.MATRIX_HOMESERVER }}/_matrix/client/v3/rooms/${ROOM_ID}/send/m.room.message/${TXN_ID}" \
+            -H "Authorization: Bearer ${{ secrets.MATRIX_SCRIBE_BOT_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "$JSON_PAYLOAD"
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "❌ Deployment failed. Check the logs above for details."
+          TITLE="❌ Toolforge Server Update Failed"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          # Generate a unique transaction ID and URL-encode the room ID
+          TXN_ID=$(date +%s%N)
+          ROOM_ID=$(python3 -c "import urllib.parse; print(urllib.parse.quote('${{ secrets.MATRIX_DATA_ROOM_ID }}'))")
+
+           curl -X PUT "${{ secrets.MATRIX_HOMESERVER }}/_matrix/client/v3/rooms/${ROOM_ID}/send/m.room.message/${TXN_ID}" \
+            -H "Authorization: Bearer ${{ secrets.MATRIX_SCRIBE_BOT_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"msgtype\": \"m.text\",
+              \"format\": \"org.matrix.custom.html\",
+              \"body\": \"$TITLE - Automated update process encountered an error.\",
+              \"formatted_body\": \"<h4>$TITLE</h4><p>⚠️ The automated update process encountered an error.</p><h5>🔍 Details:</h5><ul><li><strong>Workflow:</strong> ${{ github.workflow }}</li><li><strong>Job:</strong> ${{ github.job }}</li><li><strong>Branch:</strong> ${{ github.ref_name }}</li></ul><p><a href='$RUN_URL'>View Full Log</a></p><h5>⚠️ Common Issues:</h5><ul><li>SSH authentication to Toolforge</li><li>Wikidata dump download timeout</li><li>Corrupted/Bad Wikidata dump downloaded</li><li>SQLite generation errors</li><li>Network connectivity issues</li></ul><p>Please check the logs for more details.</p>\"
+            }" || echo "⚠️ Failed to send Matrix notification (non-fatal)"
