@@ -36,9 +36,15 @@ const (
 	resyncPeriod    = 10 * time.Minute
 	waitPeriod      = 15 * time.Second
 
-	reasonWaiting    = "WaitingForCasdoor"
-	reasonSyncFailed = "SyncFailed"
-	reasonSynced     = "Synced"
+	// unreachableRetryPeriod is used when the Casdoor endpoint itself cannot be reached or
+	// answers with a transient status. It is short so a recovered instance is picked up
+	// promptly, while still avoiding a tight retry loop.
+	unreachableRetryPeriod = 3 * time.Second
+
+	reasonWaiting      = "WaitingForCasdoor"
+	reasonSyncFailed   = "SyncFailed"
+	reasonSynced       = "Synced"
+	reasonDeleteFailed = "DeleteFailed"
 
 	clientIdKey     = "clientId"
 	clientSecretKey = "clientSecret"
@@ -48,6 +54,41 @@ var (
 	errCasdoorNotReady = errors.New("casdoor is not ready")
 	errCasdoorGone     = errors.New("casdoor is gone")
 )
+
+// isUnreachable reports whether an error from a Casdoor call is a transient availability
+// problem (connection failure, timeout or 5xx/429 response) rather than a rejected request.
+func isUnreachable(err error) bool {
+	return casdoor.IsUnreachable(err)
+}
+
+// syncFailureOutcome describes how a failed object sync should be reported and retried.
+type syncFailureOutcome struct {
+	reason  string
+	requeue time.Duration
+	// returnError is true when the reconcile should return the error to the controller
+	// runtime for rate-limited requeue; false when a fixed requeue is sufficient.
+	returnError bool
+}
+
+// classifySyncError maps a sync/delete error to a condition reason and retry policy.
+// Availability failures are reported as WaitingForCasdoor with a short fixed delay; all other
+// failures (for example a rejected credential or an invalid object) are SyncFailed and go
+// through the controller-runtime rate limiter.
+func classifySyncError(err error) syncFailureOutcome {
+	if isUnreachable(err) {
+		return syncFailureOutcome{reason: reasonWaiting, requeue: unreachableRetryPeriod}
+	}
+	return syncFailureOutcome{reason: reasonSyncFailed, returnError: true}
+}
+
+// classifyDeleteError is the delete-path counterpart: a transient availability problem keeps the
+// WaitingForCasdoor reason, while any other failure to delete is reported as DeleteFailed.
+func classifyDeleteError(err error) syncFailureOutcome {
+	if isUnreachable(err) {
+		return syncFailureOutcome{reason: reasonWaiting, requeue: unreachableRetryPeriod}
+	}
+	return syncFailureOutcome{reason: reasonDeleteFailed, returnError: true}
+}
 
 // APIEndpointFunc returns the URL the operator uses to reach a managed Casdoor instance.
 type APIEndpointFunc func(cr *operatorv1alpha1.Casdoor) string

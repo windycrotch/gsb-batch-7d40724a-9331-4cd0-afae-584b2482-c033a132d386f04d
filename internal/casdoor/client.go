@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -49,6 +51,45 @@ type response struct {
 	Status string          `json:"status"`
 	Msg    string          `json:"msg"`
 	Data   json.RawMessage `json:"data"`
+}
+
+// HTTPError is a non-2xx response from Casdoor. It carries the status code so callers can
+// tell a transient server failure (instance temporarily unavailable) from a rejected request
+// such as bad credentials.
+type HTTPError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+// IsUnreachable reports whether err means the Casdoor endpoint could not be reached or answered
+// with a transient status, so reconcilers should wait and retry rather than treat it as a
+// permanent sync failure. Business errors encoded in a 200 response (for example a wrong admin
+// password or "Unauthorized operation") are not considered unreachable.
+func IsUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusRequestTimeout ||
+			httpErr.StatusCode == http.StatusTooManyRequests ||
+			httpErr.StatusCode >= 500
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func NewClient(endpoint string, clientId string, clientSecret string) *Client {
@@ -100,7 +141,12 @@ func send(httpClient *http.Client, req *http.Request) (json.RawMessage, error) {
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("%s %s: HTTP %d: %s", req.Method, req.URL.Path, resp.StatusCode, truncate(payload))
+		return nil, &HTTPError{
+			Method:     req.Method,
+			Path:       req.URL.Path,
+			StatusCode: resp.StatusCode,
+			Body:       truncate(payload),
+		}
 	}
 
 	res := response{}

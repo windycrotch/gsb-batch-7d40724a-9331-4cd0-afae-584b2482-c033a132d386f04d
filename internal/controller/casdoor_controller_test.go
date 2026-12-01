@@ -35,7 +35,8 @@ import (
 )
 
 const (
-	timeout  = 10 * time.Second
+	// timeout is generous enough for envtest on slower (e.g. Windows) hosts under load.
+	timeout  = 20 * time.Second
 	interval = 100 * time.Millisecond
 )
 

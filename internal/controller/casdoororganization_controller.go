@@ -66,7 +66,14 @@ func (r *CasdoorOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.
 		if org.Spec.DeletionPolicy == operatorv1alpha1.DeletionPolicyDelete {
 			wasSynced := meta.IsStatusConditionTrue(org.Status.Conditions, operatorv1alpha1.ConditionReady)
 			if err := deleteObject(ctx, r.Client, org.Namespace, org.Spec.CasdoorRef, r.APIEndpoint, wasSynced, casdoor.KindOrganization, id); err != nil {
-				return ctrl.Result{}, err
+				outcome := classifyDeleteError(err)
+				message := "deleting organization " + name + " from Casdoor failed: " + err.Error()
+				r.Recorder.Event(org, corev1.EventTypeWarning, outcome.reason, message)
+				_ = r.setStatus(ctx, org, metav1.ConditionFalse, outcome.reason, message)
+				if outcome.returnError {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: outcome.requeue}, nil
 			}
 		}
 		patch := client.MergeFrom(org.DeepCopy())
@@ -98,9 +105,13 @@ func (r *CasdoorOrganizationReconciler) Reconcile(ctx context.Context, req ctrl.
 	desired["name"] = name
 
 	if _, err = syncObject(ctx, conn, casdoor.KindOrganization, id, desired); err != nil {
-		r.Recorder.Event(org, corev1.EventTypeWarning, reasonSyncFailed, err.Error())
-		_ = r.setStatus(ctx, org, metav1.ConditionFalse, reasonSyncFailed, err.Error())
-		return ctrl.Result{}, err
+		outcome := classifySyncError(err)
+		r.Recorder.Event(org, corev1.EventTypeWarning, outcome.reason, err.Error())
+		_ = r.setStatus(ctx, org, metav1.ConditionFalse, outcome.reason, err.Error())
+		if outcome.returnError {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: outcome.requeue}, nil
 	}
 
 	return ctrl.Result{RequeueAfter: resyncPeriod}, r.setStatus(ctx, org, metav1.ConditionTrue, reasonSynced, "organization "+name+" is in sync")

@@ -37,12 +37,51 @@ type fakeCasdoor struct {
 	mu      sync.Mutex
 	objects map[string]casdoor.Object
 	server  *httptest.Server
+
+	// loginCalls counts /api/login requests; lastLoginPassword records the password most
+	// recently presented, so tests can verify retry spacing and password correction.
+	loginCalls        int
+	lastLoginPassword string
+
+	// down makes every request fail with HTTP 503, simulating an unreachable instance.
+	down bool
+	// updateFailMessage, when non-empty, makes every update-* request fail with a Casdoor
+	// business error WITHOUT storing the object, simulating a mid-sync write failure.
+	updateFailMessage string
 }
 
 func newFakeCasdoor() *fakeCasdoor {
 	f := &fakeCasdoor{objects: map[string]casdoor.Object{}}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	return f
+}
+
+func (f *fakeCasdoor) loginAttempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.loginCalls
+}
+
+func (f *fakeCasdoor) lastLoginPasswordValue() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastLoginPassword
+}
+
+func (f *fakeCasdoor) setDown(down bool) {
+	f.mu.Lock()
+	f.down = down
+	f.mu.Unlock()
+}
+
+func (f *fakeCasdoor) setUpdateFailure(message string) {
+	f.mu.Lock()
+	f.updateFailMessage = message
+	f.mu.Unlock()
+}
+
+func (f *fakeCasdoor) clearUpdateFailure() {
+	f.setUpdateFailure("")
 }
 
 func (f *fakeCasdoor) get(kind string, id string) casdoor.Object {
@@ -73,9 +112,23 @@ func reply(w http.ResponseWriter, status string, msg string, data interface{}) {
 func (f *fakeCasdoor) serve(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
 
+	f.mu.Lock()
+	down := f.down
+	f.mu.Unlock()
+	if down {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "msg": "fake Casdoor is temporarily unavailable", "data": nil})
+		return
+	}
+
 	if path == "login" {
 		body := map[string]string{}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		f.loginCalls++
+		f.lastLoginPassword = body["password"]
+		f.mu.Unlock()
 		if body["username"] != "admin" || body["password"] != fakeAdminPassword {
 			reply(w, "error", "password or code is incorrect", nil)
 			return
@@ -119,6 +172,14 @@ func (f *fakeCasdoor) serve(w http.ResponseWriter, r *http.Request) {
 		f.put(kind, obj)
 		reply(w, "ok", "", "Affected")
 	case strings.HasPrefix(path, "update-"):
+		f.mu.Lock()
+		failMessage := f.updateFailMessage
+		f.mu.Unlock()
+		if failMessage != "" {
+			// Fail before storing anything, so the previous successful content remains.
+			reply(w, "error", failMessage, nil)
+			return
+		}
 		obj := casdoor.Object{}
 		_ = json.NewDecoder(r.Body).Decode(&obj)
 		f.put(strings.TrimPrefix(path, "update-"), obj)

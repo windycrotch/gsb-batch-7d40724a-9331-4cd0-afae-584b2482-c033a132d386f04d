@@ -79,7 +79,14 @@ func (r *CasdoorApplicationReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if app.Spec.DeletionPolicy != operatorv1alpha1.DeletionPolicyRetain {
 			wasSynced := meta.IsStatusConditionTrue(app.Status.Conditions, operatorv1alpha1.ConditionReady)
 			if err := deleteObject(ctx, r.Client, app.Namespace, app.Spec.CasdoorRef, r.APIEndpoint, wasSynced, casdoor.KindApplication, id); err != nil {
-				return ctrl.Result{}, err
+				outcome := classifyDeleteError(err)
+				message := "deleting application " + name + " from Casdoor failed: " + err.Error()
+				r.Recorder.Event(app, corev1.EventTypeWarning, outcome.reason, message)
+				_ = r.setStatus(ctx, app, metav1.ConditionFalse, outcome.reason, message)
+				if outcome.returnError {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: outcome.requeue}, nil
 			}
 		}
 		patch := client.MergeFrom(app.DeepCopy())
@@ -113,9 +120,13 @@ func (r *CasdoorApplicationReconciler) Reconcile(ctx context.Context, req ctrl.R
 		err = r.applyCredentialsSecret(ctx, app, conn, name, current)
 	}
 	if err != nil {
-		r.Recorder.Event(app, corev1.EventTypeWarning, reasonSyncFailed, err.Error())
-		_ = r.setStatus(ctx, app, metav1.ConditionFalse, reasonSyncFailed, err.Error())
-		return ctrl.Result{}, err
+		outcome := classifySyncError(err)
+		r.Recorder.Event(app, corev1.EventTypeWarning, outcome.reason, err.Error())
+		_ = r.setStatus(ctx, app, metav1.ConditionFalse, outcome.reason, err.Error())
+		if outcome.returnError {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: outcome.requeue}, nil
 	}
 
 	app.Status.ClientId, _ = current["clientId"].(string)

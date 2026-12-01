@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -51,11 +52,14 @@ const (
 	// Casdoor locks an account after 5 wrong passwords, so a wrong initial password must not be
 	// retried often enough to lock the administrator out.
 	bootstrapRetryPeriod = 5 * time.Minute
-	reasonSecretError    = "SecretNotReady"
-	reasonApplyError     = "ApplyFailed"
-	reasonRollingOut     = "RollingOut"
-	reasonScaledToZero   = "ScaledToZero"
-	reasonAvailable      = "Available"
+	// bootstrapUnreachableRetryPeriod paces retries when the Casdoor endpoint cannot be reached
+	// at all; such failures are transient and must recover promptly.
+	bootstrapUnreachableRetryPeriod = 5 * time.Second
+	reasonSecretError               = "SecretNotReady"
+	reasonApplyError                = "ApplyFailed"
+	reasonRollingOut                = "RollingOut"
+	reasonScaledToZero              = "ScaledToZero"
+	reasonAvailable                 = "Available"
 )
 
 var errSecretNotReady = errors.New("secret not ready")
@@ -67,6 +71,27 @@ type CasdoorReconciler struct {
 	Recorder     record.EventRecorder
 	DefaultImage string
 	APIEndpoint  APIEndpointFunc
+
+	// Clock is used for bootstrap backoff bookkeeping. It defaults to time.Now and is mainly
+	// useful for deterministic tests.
+	Clock func() time.Time
+
+	bootOnce  sync.Once
+	bootGuard *bootstrapGuard
+}
+
+func (r *CasdoorReconciler) bootstrapGuard() *bootstrapGuard {
+	r.bootOnce.Do(func() {
+		r.bootGuard = newBootstrapGuard()
+	})
+	return r.bootGuard
+}
+
+func (r *CasdoorReconciler) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock()
+	}
+	return time.Now()
 }
 
 // +kubebuilder:rbac:groups=operator.casdoor.org,resources=casdoors,verbs=get;list;watch;create;update;patch;delete
@@ -337,15 +362,36 @@ func (r *CasdoorReconciler) reconcileAPICredentials(ctx context.Context, cr *ope
 	}
 	if !meta.IsStatusConditionTrue(status.Conditions, operatorv1alpha1.ConditionReady) {
 		setCondition(metav1.ConditionFalse, reasonWaiting, "waiting for Casdoor to become ready")
-		return 0
+		return waitPeriod
 	}
 
-	clientId, clientSecret, err := r.fetchBuiltInCredentials(ctx, cr)
+	password, fingerprint, err := r.readAdminPassword(ctx, cr)
+	if err != nil {
+		r.Recorder.Event(cr, corev1.EventTypeWarning, reasonSecretError, err.Error())
+		setCondition(metav1.ConditionFalse, reasonSecretError, err.Error())
+		return secretRetryPeriod
+	}
+
+	guardKey := cr.Namespace + "/" + cr.Name
+	if wait, allowed := r.bootstrapGuard().Acquire(guardKey, fingerprint, r.now()); !allowed {
+		// The same password was attempted recently and is in its backoff window (or another
+		// reconcile is bootstrapping). Keep the last APIReady condition, which already reports
+		// the failure reason truthfully, and retry when the guard allows it.
+		return wait
+	}
+
+	clientId, clientSecret, err := casdoor.FetchBuiltInCredentials(ctx, apiEndpoint(r.APIEndpoint, cr), password)
 	if err == nil {
 		err = r.createAPICredentialsSecret(ctx, cr, name, clientId, clientSecret)
 	}
+	r.bootstrapGuard().Finish(guardKey, fingerprint, r.now(), err, bootstrapRetryPeriod, bootstrapUnreachableRetryPeriod)
+
 	if err != nil {
 		r.Recorder.Event(cr, corev1.EventTypeWarning, "BootstrapFailed", err.Error())
+		if casdoor.IsUnreachable(err) {
+			setCondition(metav1.ConditionFalse, reasonWaiting, "Casdoor API is unreachable while bootstrapping credentials: "+err.Error())
+			return bootstrapUnreachableRetryPeriod
+		}
 		setCondition(metav1.ConditionFalse, "BootstrapFailed", err.Error())
 		return bootstrapRetryPeriod
 	}
@@ -353,13 +399,20 @@ func (r *CasdoorReconciler) reconcileAPICredentials(ctx context.Context, cr *ope
 	return 0
 }
 
-func (r *CasdoorReconciler) fetchBuiltInCredentials(ctx context.Context, cr *operatorv1alpha1.Casdoor) (string, string, error) {
+// readAdminPassword returns the configured built-in/admin password and a fingerprint of its
+// value. The fingerprint lets the bootstrap guard notice a corrected password immediately.
+func (r *CasdoorReconciler) readAdminPassword(ctx context.Context, cr *operatorv1alpha1.Casdoor) (string, string, error) {
 	ref := cr.Spec.InitAdminPasswordSecretRef
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: ref.Name}, secret); err != nil {
 		return "", "", err
 	}
-	return casdoor.FetchBuiltInCredentials(ctx, apiEndpoint(r.APIEndpoint, cr), string(secret.Data[ref.Key]))
+	password := string(secret.Data[ref.Key])
+	if password == "" {
+		return "", "", fmt.Errorf("init admin password secret %q has no key %q", ref.Name, ref.Key)
+	}
+	sum := sha256.Sum256([]byte(cr.Namespace + "/" + ref.Name + "/" + ref.Key + ":" + password))
+	return password, hex.EncodeToString(sum[:]), nil
 }
 
 func (r *CasdoorReconciler) createAPICredentialsSecret(ctx context.Context, cr *operatorv1alpha1.Casdoor, name string, clientId string, clientSecret string) error {
