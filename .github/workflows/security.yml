@@ -1,0 +1,131 @@
+# Copyright 2026 CloudBlue LLC
+# SPDX-License-Identifier: Apache-2.0
+
+name: Security
+
+on:
+  push:
+    branches:
+      - master
+      - 'release/**'
+  pull_request:
+  schedule:
+    # Run weekly on Monday at 00:00 UTC
+    - cron: '0 0 * * 1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  GOVULNCHECK_VERSION: 'v1.8.0'
+  GOSEC_VERSION: 'v2.30.0'
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      code: ${{ steps.check.outputs.code }}
+    steps:
+      - name: Checkout action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: false
+
+      - name: Detect code changes
+        id: check
+        uses: ./.github/actions/detect-code-changes
+
+  govulncheck:
+    name: Vulnerability Check
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go.sum
+            plugins/contrib/go.sum
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+
+      - name: Run govulncheck (root module)
+        run: govulncheck ./...
+
+      - name: Run govulncheck (SDK module)
+        run: cd sdk && govulncheck ./...
+
+      - name: Run govulncheck (Contrib module)
+        run: cd plugins/contrib && govulncheck ./...
+
+      - name: Run govulncheck (admin module)
+        run: cd admin && govulncheck ./...
+
+  gosec:
+    name: Security Scan (gosec)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go.sum
+            plugins/contrib/go.sum
+
+      - name: Install gosec
+        run: go install github.com/securego/gosec/v2/cmd/gosec@${{ env.GOSEC_VERSION }}
+
+      - name: Run gosec (root module)
+        # G706 (Log injection): All logging uses slog structured logging where
+        #   values are written as separate JSON key-value pairs, never interpolated
+        #   into message strings. Log injection is not possible.
+        #   Safety net: the "no-raw-logging" step below enforces that all
+        #   production code uses slog, not fmt.Print*/log.Print*.
+        run: gosec -exclude=G706 -exclude-dir=sdk -exclude-dir=plugins -exclude-dir=admin ./...
+
+      - name: Run gosec (SDK module)
+        run: cd sdk && gosec ./...
+
+      - name: Run gosec (Contrib module)
+        run: cd plugins/contrib && gosec ./...
+
+      - name: Run gosec (admin module)
+        # Use -tags=dev so the embed directive for ui/dist is not required.
+        run: cd admin && gosec -tags=dev -exclude=G706 ./...
+
+  # TODO: Enable when repo is public (requires GitHub Advanced Security)
+  # dependency-review:
+  #   name: Dependency Review
+  #   runs-on: ubuntu-latest
+  #   if: github.event_name == 'pull_request'
+  #   steps:
+  #     - name: Checkout code
+  #       uses: actions/checkout@v4
+
+  #     - name: Dependency Review
+  #       uses: actions/dependency-review-action@v4
+  #       with:
+  #         fail-on-severity: high

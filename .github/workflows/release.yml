@@ -1,0 +1,371 @@
+# Copyright 2026 CloudBlue LLC
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*' # Core releases: v1.0.0, v1.2.3
+      - 'sdk/v*' # SDK releases: sdk/v1.0.0
+      - 'plugins/contrib/v*' # Contrib releases: plugins/contrib/v0.1.0
+      - 'admin/v*' # Admin portal releases: admin/v1.0.0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read # release-notes.sh reads changed files via the PRs API
+
+env:
+  GOVULNCHECK_VERSION: 'v1.8.0'
+  PNPM_VERSION: '10.28.2'
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Only run for core version tags (v*), not SDK tags
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go.sum
+
+      - name: Run vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+          govulncheck ./...
+          cd sdk && govulncheck ./...
+
+      - name: Run tests before release
+        run: |
+          go test -race ./...
+          cd sdk && go test -race ./...
+
+      - name: Build binaries for multiple platforms
+        run: |
+          mkdir -p dist
+
+          # Build flags matching Makefile production build
+          VERSION="${{ github.ref_name }}"
+          GIT_COMMIT="${{ github.sha }}"
+          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          LDFLAGS="-s -w \
+            -X main.Version=${VERSION} \
+            -X main.GitCommit=${GIT_COMMIT} \
+            -X main.BuildDate=${BUILD_DATE} \
+            -X github.com/cloudblue/chaperone/internal/proxy.allowInsecureTargets=false"
+
+          # Linux AMD64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o dist/chaperone-linux-amd64 \
+            ./cmd/chaperone
+
+          # Linux ARM64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o dist/chaperone-linux-arm64 \
+            ./cmd/chaperone
+
+          # Darwin (macOS) AMD64
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o dist/chaperone-darwin-amd64 \
+            ./cmd/chaperone
+
+          # Darwin (macOS) ARM64 (Apple Silicon)
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o dist/chaperone-darwin-arm64 \
+            ./cmd/chaperone
+
+          # Onboard tool LDFLAGS (no proxy-specific flags)
+          ONBOARD_LDFLAGS="-s -w \
+            -X main.Version=${VERSION} \
+            -X main.GitCommit=${GIT_COMMIT} \
+            -X main.BuildDate=${BUILD_DATE}"
+
+          # chaperone-onboard: Linux AMD64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -ldflags "${ONBOARD_LDFLAGS}" \
+            -o dist/chaperone-onboard-linux-amd64 \
+            ./cmd/chaperone-onboard
+
+          # chaperone-onboard: Linux ARM64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -ldflags "${ONBOARD_LDFLAGS}" \
+            -o dist/chaperone-onboard-linux-arm64 \
+            ./cmd/chaperone-onboard
+
+          # chaperone-onboard: Darwin (macOS) AMD64
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build \
+            -ldflags "${ONBOARD_LDFLAGS}" \
+            -o dist/chaperone-onboard-darwin-amd64 \
+            ./cmd/chaperone-onboard
+
+          # chaperone-onboard: Darwin (macOS) ARM64 (Apple Silicon)
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
+            -ldflags "${ONBOARD_LDFLAGS}" \
+            -o dist/chaperone-onboard-darwin-arm64 \
+            ./cmd/chaperone-onboard
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > checksums.txt
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-notes.sh "${{ github.ref_name }}" 'v*' core > release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: false
+          body_path: release-notes.md
+          files: |
+            dist/chaperone-*
+            dist/checksums.txt
+
+  # Notify on SDK releases (no binaries to build)
+  sdk-release:
+    name: SDK Release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/sdk/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go.sum
+
+      - name: Run vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+          cd sdk && govulncheck ./...
+
+      - name: Run SDK tests
+        run: cd sdk && go test -race ./...
+
+      - name: Extract SDK version
+        id: version
+        run: echo "sdk_version=${GITHUB_REF_NAME#sdk/}" >> $GITHUB_OUTPUT
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## SDK Release ${{ github.ref_name }}"
+            echo
+            echo "This is a release of the Chaperone SDK module."
+            echo
+            echo "### Installation"
+            echo '```bash'
+            echo "go get github.com/cloudblue/chaperone/sdk@${{ steps.version.outputs.sdk_version }}"
+            echo '```'
+            echo
+            bash .github/scripts/release-notes.sh "${{ github.ref_name }}" 'sdk/v*' sdk
+          } > release-notes.md
+
+      - name: Create GitHub Release for SDK
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: false
+          body_path: release-notes.md
+
+  # Notify on Contrib releases (no binaries to build)
+  contrib-release:
+    name: Contrib Release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/plugins/contrib/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go.sum
+            plugins/contrib/go.sum
+
+      - name: Run vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+          cd plugins/contrib && govulncheck ./...
+
+      - name: Run Contrib tests
+        run: cd plugins/contrib && go test -race ./...
+
+      - name: Extract Contrib version
+        id: version
+        run: echo "contrib_version=${GITHUB_REF_NAME#plugins/contrib/}" >> $GITHUB_OUTPUT
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## Contrib Release ${{ github.ref_name }}"
+            echo
+            echo "This is a release of the Chaperone Contrib Plugins module."
+            echo
+            echo "### Installation"
+            echo '```bash'
+            echo "go get github.com/cloudblue/chaperone/plugins/contrib@${{ steps.version.outputs.contrib_version }}"
+            echo '```'
+            echo
+            bash .github/scripts/release-notes.sh "${{ github.ref_name }}" 'plugins/contrib/v*' contrib
+          } > release-notes.md
+
+      - name: Create GitHub Release for Contrib
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: false
+          body_path: release-notes.md
+
+  # Build admin portal binaries (UI embedded into chaperone-admin)
+  admin-release:
+    name: Admin Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: startsWith(github.ref, 'refs/tags/admin/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install pnpm
+        run: corepack enable && corepack prepare pnpm@${{ env.PNPM_VERSION }} --activate
+
+      - name: Install UI dependencies
+        working-directory: admin/ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build UI
+        working-directory: admin/ui
+        run: pnpm build
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: admin/go.mod
+          cache-dependency-path: admin/go.sum
+
+      - name: Run vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+          cd admin && govulncheck ./...
+
+      - name: Run tests before release
+        run: cd admin && go test -race ./...
+
+      - name: Extract admin version
+        id: version
+        run: echo "admin_version=${GITHUB_REF_NAME#admin/}" >> $GITHUB_OUTPUT
+
+      - name: Build admin binaries for multiple platforms
+        run: |
+          mkdir -p dist
+
+          VERSION="${{ steps.version.outputs.admin_version }}"
+          GIT_COMMIT="${{ github.sha }}"
+          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          LDFLAGS="-s -w \
+            -X main.Version=${VERSION} \
+            -X main.GitCommit=${GIT_COMMIT} \
+            -X main.BuildDate=${BUILD_DATE}"
+
+          cd admin
+
+          # chaperone-admin: Linux AMD64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o ../dist/chaperone-admin-linux-amd64 \
+            ./cmd/chaperone-admin
+
+          # chaperone-admin: Linux ARM64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o ../dist/chaperone-admin-linux-arm64 \
+            ./cmd/chaperone-admin
+
+          # chaperone-admin: Darwin (macOS) AMD64
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o ../dist/chaperone-admin-darwin-amd64 \
+            ./cmd/chaperone-admin
+
+          # chaperone-admin: Darwin (macOS) ARM64 (Apple Silicon)
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
+            -ldflags "${LDFLAGS}" \
+            -o ../dist/chaperone-admin-darwin-arm64 \
+            ./cmd/chaperone-admin
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > checksums.txt
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "## Admin Portal Release ${{ steps.version.outputs.admin_version }}"
+            echo
+            echo "Ships the \`chaperone-admin\` binary with the Vue UI embedded."
+            echo "Use \`chaperone-admin create-user\` to seed the initial admin user."
+            echo
+            bash .github/scripts/release-notes.sh "${{ github.ref_name }}" 'admin/v*' admin
+          } > release-notes.md
+
+      - name: Create GitHub Release for Admin
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: false
+          body_path: release-notes.md
+          files: |
+            dist/chaperone-admin-*
+            dist/checksums.txt

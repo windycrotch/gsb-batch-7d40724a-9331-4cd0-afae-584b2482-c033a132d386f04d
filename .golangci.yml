@@ -1,0 +1,189 @@
+# golangci-lint configuration
+# https://golangci-lint.run/usage/configuration/
+version: "2"
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+
+linters:
+  enable:
+    - bodyclose # Check HTTP response body is closed
+    - contextcheck # Check context usage
+    - copyloopvar # Detect copied loop variables
+    - durationcheck # Check duration multiplication
+    - errname # Check error naming conventions
+    - errorlint # Find error wrapping issues
+    - forbidigo # Forbid fmt.Print*/log.Print* in production code
+    - exhaustive # Check switch exhaustiveness
+    - funlen # Limit function length
+    - gochecknoinits # No init functions
+    - gocognit # Cognitive complexity
+    - goconst # Find repeated strings
+    - gocritic # Opinionated linter
+    - gosec # Security checker
+    - misspell # Find misspellings
+    - nilerr # Check nil error returns
+    - noctx # Check HTTP requests use context
+    - prealloc # Suggest preallocations
+    - revive # Replacement for golint
+    - unconvert # Remove unnecessary conversions
+    - unparam # Find unused parameters
+    - whitespace # Check whitespace
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+
+    funlen:
+      lines: 60
+      statements: 40
+
+    gocognit:
+      min-complexity: 15
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+
+    goconst:
+      min-len: 3
+      min-occurrences: 3
+
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+      disabled-checks:
+        - hugeParam # Allow large structs as params
+
+    forbidigo:
+      # Use type info so patterns match fully-qualified names even with import aliases.
+      analyze-types: true
+      forbid:
+        - pattern: '^fmt\.Print(f|ln)?$'
+          msg: "Use log/slog for output in production code (fmt.Print* is only allowed in cmd/)."
+        - pattern: '^log\.Print(f|ln)?$'
+          msg: "Use log/slog instead of the log package."
+        - pattern: '^log\.Fatal(f|ln)?$'
+          msg: "Use log/slog instead of the log package."
+        - pattern: '^log\.Panic(f|ln)?$'
+          msg: "Use log/slog instead of the log package."
+
+    gosec:
+      excludes:
+        - G104 # Unhandled errors (covered by errcheck)
+
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: exported
+        - name: increment-decrement
+        - name: var-naming
+        - name: var-declaration
+        - name: package-comments
+        - name: range
+        - name: receiver-naming
+        - name: time-naming
+        - name: indent-error-flow
+        - name: errorf
+        - name: empty-block
+        - name: superfluous-else
+        - name: unreachable-code
+
+  exclusions:
+    generated: lax
+
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+
+    rules:
+      # Exclude some linters from running on test files
+      - linters:
+          - goconst
+          - gocritic
+          - gosec
+          - errcheck
+          - funlen
+          - gocognit
+          - staticcheck
+        path: _test\.go
+
+      # Allow ignored errors in compliance test kit (tests panic behavior, not error handling)
+      - linters:
+          - errcheck
+        path: compliance/
+
+      # Allow init functions in main and cmd packages
+      - linters:
+          - gochecknoinits
+        path: cmd/
+
+      # Allow init functions in main package
+      - linters:
+          - gochecknoinits
+        path: main\.go
+
+      # Allow fmt.Print*/log.* in CLI entry points and test files
+      - linters:
+          - forbidigo
+        path: (cmd/|_test\.go)
+
+      - linters:
+          - revive
+        path: internal/context/
+        text: "var-naming: avoid package names"
+
+      - linters:
+          - revive
+        path: admin/api/
+        text: "var-naming: avoid meaningless package names"
+
+      # Allow pkg/crypto name even though it conflicts with stdlib.
+      # This package handles certificate generation, not general crypto.
+      # TODO: Consider renaming to pkg/certs in future refactor.
+      - linters:
+          - revive
+        path: pkg/crypto/
+        text: "var-naming: avoid package names"
+
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+issues:
+  max-issues-per-linter: 50
+  max-same-issues: 10
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+  settings:
+    gofmt:
+      simplify: true
+
+    goimports:
+      local-prefixes:
+        - github.com/cloudblue/chaperone
+
+  exclusions:
+    generated: lax
+
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
