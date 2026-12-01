@@ -416,6 +416,7 @@ func (t *UsageTracker) RecordHealthCheck(ctx context.Context, proxyID int, succe
 			END,
 			updated_at = NOW()
 		WHERE id = $4
+		RETURNING status
 	`
 
 	var lastError *string
@@ -423,8 +424,17 @@ func (t *UsageTracker) RecordHealthCheck(ctx context.Context, proxyID int, succe
 		lastError = &errorMsg
 	}
 
-	_, err := t.repo.GetDB().Pool.Exec(ctx, query, now, success, lastError, proxyID)
-	return err
+	var newStatus string
+	if err := t.repo.GetDB().Pool.QueryRow(ctx, query, now, success, lastError, proxyID).Scan(&newStatus); err != nil {
+		return err
+	}
+
+	// Converge the in-memory rotation state with this authoritative check.
+	// Only fan out on an actual status transition so a still-healthy or
+	// still-dead result doesn't churn selectors (and doesn't bump epochs,
+	// which would needlessly fence in-flight attempts).
+	notifyHealthTransition(proxyID, success, newStatus)
+	return nil
 }
 
 // RecordManualTestResult persists the result of an explicit manual proxy test.
@@ -455,8 +465,25 @@ func (t *UsageTracker) RecordManualTestResult(ctx context.Context, proxyID int, 
 		WHERE id = $5
 	`
 
-	_, err := t.repo.GetDB().Pool.Exec(ctx, query, now, lastError, status, success, proxyID)
-	return err
+	if _, err := t.repo.GetDB().Pool.Exec(ctx, query, now, lastError, status, success, proxyID); err != nil {
+		return err
+	}
+
+	// A manual test applies its verdict immediately, so mirror it in-memory.
+	notifyHealthTransition(proxyID, success, status)
+	return nil
+}
+
+// notifyHealthTransition relays an authoritative health-check verdict to the
+// process-wide availability registry. It runs after the DB write committed, so
+// the in-memory rotation state can never disagree with the persisted status.
+func notifyHealthTransition(proxyID int, success bool, newStatus string) {
+	switch {
+	case success && newStatus == "active":
+		DefaultAvailabilityRegistry.MarkAvailable(proxyID)
+	case !success && newStatus == "failed":
+		DefaultAvailabilityRegistry.MarkUnavailable(proxyID)
+	}
 }
 
 // GetRecentRequests retrieves recent requests for a proxy

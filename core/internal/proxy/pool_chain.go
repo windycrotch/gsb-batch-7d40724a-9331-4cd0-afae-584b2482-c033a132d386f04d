@@ -18,6 +18,34 @@ import (
 // accumulate within a chain before it is evicted from its pool (AUD-11).
 const chainFailureThreshold = 3
 
+// RetryExhaustedError is returned when every retry across the pool chain has
+// been consumed. It carries the identity of the proxy used by the final
+// attempt so callers can attribute the failure record (and any stats write) to
+// the proxy that actually served the request rather than dropping it or
+// blaming proxy id 0.
+type RetryExhaustedError struct {
+	ProxyID      int
+	ProxyAddress string
+	Attempts     int
+	LastErr      error
+}
+
+func (e *RetryExhaustedError) Error() string {
+	if e.LastErr != nil {
+		return fmt.Sprintf("all %d attempts failed, last proxy %s: %v", e.Attempts, e.ProxyAddress, e.LastErr)
+	}
+	return fmt.Sprintf("all %d attempts failed", e.Attempts)
+}
+
+func (e *RetryExhaustedError) Unwrap() error { return e.LastErr }
+
+// pickedProxy bundles a selection with the availability epoch it was made at.
+type pickedProxy struct {
+	proxy  *models.Proxy
+	selIdx int
+	epoch  uint64
+}
+
 // PoolChain holds an ordered list of pool selectors for a user:
 // index 0 = main pool, index 1..N = fallback pools.
 // It refreshes pool selectors periodically and provides the high-level
@@ -47,6 +75,14 @@ func NewPoolChain(db *database.DB, pools []models.ProxyPool, maxRetry int, log *
 	}
 }
 
+// Close unregisters all selectors from the availability registry. Call it when
+// the chain is discarded (user-chain eviction, server shutdown).
+func (c *PoolChain) Close() {
+	for _, sel := range c.selectors {
+		sel.Close()
+	}
+}
+
 // Refresh reloads all pool selectors (non-blocking goroutine).
 func (c *PoolChain) Refresh(ctx context.Context) {
 	var wg sync.WaitGroup
@@ -64,30 +100,38 @@ func (c *PoolChain) Refresh(ctx context.Context) {
 }
 
 // pickProxy iterates through pool selectors until it finds an active proxy
-// that hasn't been tried yet. Returns (proxy, selectorIndex).
-func (c *PoolChain) pickProxy(ctx context.Context, tried map[int]bool) (*models.Proxy, int, error) {
+// that hasn't been tried yet. The returned epoch lets the caller fence a late
+// failure report if the proxy recovers before the attempt result lands.
+func (c *PoolChain) pickProxy(ctx context.Context, tried map[int]bool) (pickedProxy, error) {
 	for i, sel := range c.selectors {
 		if !sel.HasActive() {
 			continue
 		}
-		// Try up to len(proxies) times to find an untried one in this pool
+		// Try up to len(proxies) times to find an untried one in this pool.
 		for attempt := 0; attempt < 10; attempt++ {
-			p, err := sel.Select(ctx)
+			p, epoch, err := sel.SelectWithEpoch(ctx)
 			if err != nil {
 				break
 			}
 			if !tried[p.ID] {
-				return p, i, nil
+				return pickedProxy{proxy: p, selIdx: i, epoch: epoch}, nil
 			}
 		}
 	}
-	return nil, -1, fmt.Errorf("no untried proxies available across all pools")
+	return pickedProxy{}, fmt.Errorf("no untried proxies available across all pools")
 }
 
-// markFailed records a failure for the proxy and only removes it from its pool's
-// in-memory list after chainFailureThreshold consecutive failures, so transient
-// timeouts don't immediately evict a healthy proxy (AUD-11).
-func (c *PoolChain) markFailed(selIdx int, proxyID int) {
+// markFailed records a failure for the proxy and only removes it from its
+// pool's in-memory list after chainFailureThreshold consecutive failures, so
+// transient timeouts don't immediately evict a healthy proxy (AUD-11).
+//
+// The epoch is the availability generation observed at selection time. If the
+// proxy has since transitioned (typically a health check recovered it), the
+// failure is stale and must NOT re-evict it: the consecutive-failure counter is
+// reset instead and the eviction is skipped.
+func (c *PoolChain) markFailed(selIdx int, pick pickedProxy) {
+	proxyID := pick.proxy.ID
+
 	c.mu.Lock()
 	c.failCounts[proxyID]++
 	count := c.failCounts[proxyID]
@@ -96,12 +140,51 @@ func (c *PoolChain) markFailed(selIdx int, proxyID int) {
 	}
 	c.mu.Unlock()
 
-	if count < chainFailureThreshold {
+	if selIdx < 0 || selIdx >= len(c.selectors) {
 		return
 	}
-	if selIdx >= 0 && selIdx < len(c.selectors) {
-		c.selectors[selIdx].RemoveProxy(proxyID)
+	sel := c.selectors[selIdx]
+
+	// Hold the selector lock across the epoch check and the eviction so a
+	// health-check recovery cannot interleave between the two and have its
+	// verdict immediately overwritten (a check-then-act race). The chain lock
+	// is never taken while holding this lock, so there is no lock-ordering
+	// deadlock with the registry/refresh paths.
+	sel.mu.Lock()
+	currentEpoch := sel.epochs[proxyID]
+	_, isMember := sel.findMemberLocked(proxyID)
+
+	if !isMember {
+		sel.mu.Unlock()
+		// The proxy left the pool (refresh/removal); drop any residual failure
+		// accounting so the map cannot accumulate ids for proxies no longer routed.
+		c.mu.Lock()
+		delete(c.failCounts, proxyID)
+		c.mu.Unlock()
+		return
 	}
+	if currentEpoch != pick.epoch {
+		sel.mu.Unlock()
+		// The proxy's availability changed after this attempt started. A
+		// recovery bumped the epoch, so this failure report belongs to the old
+		// incarnation — discard its accounting and leave the proxy in rotation.
+		c.mu.Lock()
+		delete(c.failCounts, proxyID)
+		c.mu.Unlock()
+		c.logger.Warn("pool chain: discarding stale failure after proxy transition",
+			"proxy", pick.proxy.Address,
+			"observed_epoch", pick.epoch,
+			"current_epoch", currentEpoch,
+		)
+		return
+	}
+
+	if count >= chainFailureThreshold {
+		// Evict atomically with the epoch validation. MarkUnavailable re-checks
+		// membership and bumps the epoch, fencing any other in-flight attempts.
+		sel.markUnavailableLocked(proxyID)
+	}
+	sel.mu.Unlock()
 }
 
 // markSucceeded resets the consecutive-failure counter for a proxy.
@@ -114,6 +197,10 @@ func (c *PoolChain) markSucceeded(proxyID int) {
 // SendWithRetry attempts to forward an HTTP request through the chain.
 // On each attempt it picks the next fresh proxy. If a pool has no active proxies
 // it moves to the next pool automatically.
+//
+// On total failure it returns a *RetryExhaustedError carrying the last proxy
+// actually attempted together with that proxy's id, so failure stats are
+// attributed correctly (the id is also returned directly).
 func (c *PoolChain) SendWithRetry(
 	req *http.Request,
 	ctx context.Context,
@@ -127,17 +214,22 @@ func (c *PoolChain) SendWithRetry(
 	}
 
 	var lastErr error
+	var lastPick pickedProxy
+	attempts := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		selectedProxy, selIdx, err := c.pickProxy(ctx, tried)
+		pick, err := c.pickProxy(ctx, tried)
 		if err != nil {
-			return nil, 0, fmt.Errorf("no proxy available: %w", lastErr)
+			break
 		}
+		selectedProxy := pick.proxy
+		lastPick = pick
+		attempts++
 		tried[selectedProxy.ID] = true
 
 		log.Info("pool chain: trying proxy",
 			"attempt", attempt+1,
 			"max", maxAttempts,
-			"pool_idx", selIdx,
+			"pool_idx", pick.selIdx,
 			"proxy", selectedProxy.Address,
 		)
 
@@ -180,7 +272,7 @@ func (c *PoolChain) SendWithRetry(
 			}
 			lastErr = fmt.Errorf("proxy %s attempt %d: %w", selectedProxy.Address, attempt+1, err)
 			log.Warn("pool chain: proxy failed", "proxy", selectedProxy.Address, "err", err)
-			c.markFailed(selIdx, selectedProxy.ID)
+			c.markFailed(pick.selIdx, pick)
 			continue
 		}
 
@@ -192,10 +284,21 @@ func (c *PoolChain) SendWithRetry(
 		return resp, selectedProxy.ID, nil
 	}
 
-	return nil, 0, fmt.Errorf("all %d attempts failed, last: %w", maxAttempts, lastErr)
+	if lastPick.proxy == nil {
+		// No proxy could be selected at all: nothing to attribute to.
+		return nil, 0, fmt.Errorf("no proxy available: %w", lastErr)
+	}
+	return nil, lastPick.proxy.ID, &RetryExhaustedError{
+		ProxyID:      lastPick.proxy.ID,
+		ProxyAddress: lastPick.proxy.Address,
+		Attempts:     attempts,
+		LastErr:      lastErr,
+	}
 }
 
 // ConnectWithRetry establishes a TCP tunnel (HTTPS CONNECT) through the chain.
+// Like SendWithRetry it attributes an exhausted retry to the last proxy that
+// was actually dialed.
 func (c *PoolChain) ConnectWithRetry(
 	host string,
 	ctx context.Context,
@@ -209,11 +312,16 @@ func (c *PoolChain) ConnectWithRetry(
 	}
 
 	var lastErr error
+	var lastPick pickedProxy
+	attempts := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		selectedProxy, selIdx, err := c.pickProxy(ctx, tried)
+		pick, err := c.pickProxy(ctx, tried)
 		if err != nil {
-			return nil, 0, fmt.Errorf("no proxy available: %w", lastErr)
+			break
 		}
+		selectedProxy := pick.proxy
+		lastPick = pick
+		attempts++
 		tried[selectedProxy.ID] = true
 
 		log.Info("pool chain CONNECT: trying proxy",
@@ -227,7 +335,7 @@ func (c *PoolChain) ConnectWithRetry(
 		if err != nil {
 			lastErr = fmt.Errorf("CONNECT proxy %s attempt %d: %w", selectedProxy.Address, attempt+1, err)
 			log.Warn("pool chain CONNECT: failed", "proxy", selectedProxy.Address, "err", err)
-			c.markFailed(selIdx, selectedProxy.ID)
+			c.markFailed(pick.selIdx, pick)
 			continue
 		}
 
@@ -236,7 +344,15 @@ func (c *PoolChain) ConnectWithRetry(
 		return conn, selectedProxy.ID, nil
 	}
 
-	return nil, 0, fmt.Errorf("all %d CONNECT attempts failed, last: %w", maxAttempts, lastErr)
+	if lastPick.proxy == nil {
+		return nil, 0, fmt.Errorf("no proxy available: %w", lastErr)
+	}
+	return nil, lastPick.proxy.ID, &RetryExhaustedError{
+		ProxyID:      lastPick.proxy.ID,
+		ProxyAddress: lastPick.proxy.Address,
+		Attempts:     attempts,
+		LastErr:      lastErr,
+	}
 }
 
 // connectViaProxyStandalone is a standalone version of connectViaProxy (no handler receiver needed).

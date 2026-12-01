@@ -189,8 +189,17 @@ func (h *UpstreamProxyHandler) HandleConnectRequest(w http.ResponseWriter, r *ht
 		h.logger.Error("CONNECT upstream failed",
 			"source", "proxy",
 			"host", host,
+			"proxy_id", proxyID,
 			"error", err,
 		)
+		// Attribute the failure to the proxy the last attempt actually dialed.
+		// ConnectWithRetry returns its id together with a *RetryExhaustedError,
+		// so a dead tunnel is recorded against the real upstream instead of
+		// being silently dropped (the old path returned proxyID 0 and skipped
+		// the record entirely).
+		if proxyID > 0 {
+			h.recordAsync(proxyID, "", "CONNECT://"+host, http.MethodConnect, nil, err, int(time.Since(startTime).Milliseconds()), startTime)
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}

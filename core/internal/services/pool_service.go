@@ -21,12 +21,25 @@ type PoolService struct {
 	proxyRepo *repository.ProxyRepository
 	logger    *logger.Logger
 
+	// onStatusChange, when set, is invoked after every health-check status
+	// write with (proxyID, newStatus). It converges the proxy engine's in-memory
+	// rotation state with the authoritative pool health check, so a recovered
+	// proxy re-enters rotation immediately and a dead one leaves it without
+	// waiting for the next periodic refresh.
+	onStatusChange func(proxyID int, status string)
+
 	// per-pool rotation state (roundrobin index, stick counters)
 	mu          sync.Mutex
 	rrIndex     map[int]int       // pool_id -> current roundrobin index
 	stickCur    map[int]int       // pool_id -> current proxy index in stick mode
 	stickCount  map[int]int       // pool_id -> requests served on current proxy
 	lastCronRun map[int]time.Time // pool_id -> last scheduled health-check run
+}
+
+// SetStatusChangeHook installs the availability convergence hook (wired to the
+// proxy package's availability registry at composition time).
+func (ps *PoolService) SetStatusChangeHook(fn func(proxyID int, status string)) {
+	ps.onStatusChange = fn
 }
 
 // NewPoolService creates a new PoolService
@@ -326,13 +339,32 @@ func (ps *PoolService) checkOneProxyTimeout(ctx context.Context, p *models.Proxy
 	return result
 }
 
-// updateProxyStatus writes the new status to the DB
+// updateProxyStatus writes the new status to the DB and, when it actually
+// transitions, fans the verdict out through the status-change hook so the
+// proxy engine's pool selectors converge on the same availability state.
 func (ps *PoolService) updateProxyStatus(ctx context.Context, proxyID int, status string) {
-	if _, err := ps.proxyRepo.GetDB().Pool.Exec(ctx,
-		`UPDATE proxies SET status = $1, last_check = NOW(), updated_at = NOW() WHERE id = $2`,
-		status, proxyID); err != nil {
+	// Capture the pre-update status in a CTE so the hook only fires on a real
+	// transition (RETURNING alone would report the already-updated row).
+	const query = `
+		WITH before AS (
+			SELECT status AS old_status FROM proxies WHERE id = $2
+		), upd AS (
+			UPDATE proxies
+			SET status = $1, last_check = NOW(), updated_at = NOW()
+			WHERE id = $2
+		)
+		SELECT old_status FROM before
+	`
+	var previous string
+	err := ps.proxyRepo.GetDB().Pool.QueryRow(ctx, query, status, proxyID).Scan(&previous)
+	if err != nil {
 		ps.logger.Warn("failed to update proxy status",
 			"proxy_id", proxyID, "status", status, "error", err)
+		return
+	}
+
+	if ps.onStatusChange != nil && previous != status {
+		ps.onStatusChange(proxyID, status)
 	}
 }
 

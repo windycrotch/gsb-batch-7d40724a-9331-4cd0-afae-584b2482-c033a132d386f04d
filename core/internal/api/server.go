@@ -119,6 +119,17 @@ func New(cfg *config.Config, log *logger.Logger, db *database.DB) *Server {
 	// putting dead proxies back into rotation. Pool-level health checks (cron-
 	// scheduled per pool in PoolService) are the single source of truth.
 	poolSvc := services.NewPoolService(poolRepo, proxyRepo, log)
+	// Converge authoritative pool health-check verdicts with the proxy engine's
+	// in-memory pool selectors: a recovered proxy re-enters rotation immediately
+	// and a dead one is evicted immediately, across every cached user chain.
+	poolSvc.SetStatusChangeHook(func(proxyID int, status string) {
+		switch status {
+		case "active", "idle":
+			proxy.DefaultAvailabilityRegistry.MarkAvailable(proxyID)
+		case "failed":
+			proxy.DefaultAvailabilityRegistry.MarkUnavailable(proxyID)
+		}
+	})
 
 	// Initialize handlers
 	authHandler := handlers.NewAuthHandler(settingsRepo, adminRepo, log, jwtSecret, cfg.AdminUser, cfg.AdminPass)

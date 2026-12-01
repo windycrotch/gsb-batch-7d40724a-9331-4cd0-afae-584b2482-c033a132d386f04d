@@ -270,6 +270,10 @@ func (m *UserAuthMiddleware) refreshLoop() {
 			for _, k := range expired {
 				// Re-check under the write lock in case it was refreshed since the snapshot.
 				if e, ok := m.cache[k]; ok && now.After(e.expiresAt) {
+					// Unregister the evicted chain's selectors from the
+					// availability registry so they stop receiving transitions
+					// and cannot leak.
+					e.chain.Close()
 					delete(m.cache, k)
 				}
 			}
@@ -287,6 +291,9 @@ func (m *UserAuthMiddleware) refreshLoop() {
 // InvalidateUser removes a user's cached chain (call after user is updated/deleted).
 func (m *UserAuthMiddleware) InvalidateUser(username string) {
 	m.mu.Lock()
+	if entry, ok := m.cache[username]; ok {
+		entry.chain.Close()
+	}
 	delete(m.cache, username)
 	m.mu.Unlock()
 }
