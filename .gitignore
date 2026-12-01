@@ -1,0 +1,118 @@
+# ── Compiled Binaries ─────────────────────────────────────────────────────────
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Named binaries (root-level Go build output only)
+/career_finder
+/discover
+/fetch_jobs
+/fetch_jobs_linux
+/harvest_companies_linux
+/harvest_urls
+/probe_ats
+/probe_ats_linux
+/probe_workday
+/review_nearmiss
+/tier2
+/tier2_v3
+/verify_custom
+bin/
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ── Data & Artifacts (generated at runtime) ───────────────────────────────────
+*.ndjson
+*.csv
+*.json
+!package.json
+!tsconfig.json
+!go.mod
+!go.sum
+*.txt
+!requirements.txt
+!LICENSE.txt
+wayback_*.txt
+crtsh_*.txt
+extracted_*.txt
+workday_companies.txt
+discovered_urls.txt
+reachable_urls.txt
+
+# Checkpoint files
+*_checkpoint.json
+probe_checkpoint.json
+probe_results.json
+
+# ── Rust / Cargo ──────────────────────────────────────────────────────────────
+target/
+**/*.rs.bk
+Cargo.lock
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+*.egg
+.installed.cfg
+pip-log.txt
+pip-delete-this-directory.txt
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+.pytest_cache/
+.hypothesis/
+.ipynb_checkpoints
+*.ipynb
+
+# gRPC generated
+*_pb2.py
+*_pb2_grpc.py
+
+# ── Environments ──────────────────────────────────────────────────────────────
+.env
+.venv
+env/
+venv/
+ENV/
+
+# ── Terraform ─────────────────────────────────────────────────────────────────
+.terraform/
+*.tfstate
+*.tfstate.backup
+
+# ── Docker Volumes ────────────────────────────────────────────────────────────
+redpanda_data/
+postgres_data/
+redis_data/
+
+# ── macOS ─────────────────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+backups/
+*.db
+*.sqlite3
+data/
+feedback.json
+validation_results.json
