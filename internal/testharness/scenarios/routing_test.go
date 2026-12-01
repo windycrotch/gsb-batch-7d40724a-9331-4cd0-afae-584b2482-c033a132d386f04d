@@ -1,6 +1,7 @@
 package scenarios
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -63,8 +64,10 @@ func TestLabels(t *testing.T) {
 		us, usQbit := e.agent(t, "us", map[string]string{"region": "us", "disk": "ssd"})
 		e.WaitReady(t, eu, us)
 
-		for range 3 {
-			tk := e.release("Labels.Release-GRP", 10*mb)
+		// each post is a distinct release (different content), so none is
+		// treated as a redelivery of an earlier one
+		for i := range 3 {
+			tk := e.release(fmt.Sprintf("Labels%d.Release-GRP", i), 10*mb)
 			tk.Labels = map[string]string{"region": "us"}
 			tk.MaxAllowedReplicas = 2
 
@@ -113,8 +116,8 @@ func TestScoring_prefersIdleAgent(t *testing.T) {
 	busyQbit.SetActiveDownloads(fakeqbit.Torrent{Hash: "a", Name: "Busy", Size: 100 * mb, AmountLeft: 90 * mb, Progress: 0.1, ETA: 3600})
 	e.WaitReady(t, busy, idle)
 
-	for range 5 {
-		tk := e.release("Score.Release-GRP", 10*mb)
+	for i := range 5 {
+		tk := e.release(fmt.Sprintf("Score%d.Release-GRP", i), 10*mb)
 		tk.MaxAllowedReplicas = 1
 
 		status, body := e.Webhook(t, tk)
@@ -149,8 +152,8 @@ func TestScoring_ignoresUnreachableClients(t *testing.T) {
 		return cs.Name == "busy" || slices.Contains(cs.Reasons, stats.ReasonClientUnreachable)
 	})
 
-	for range 3 {
-		status, body := e.Webhook(t, e.release("Unreachable.Release-GRP", 10*mb))
+	for i := range 3 {
+		status, body := e.Webhook(t, e.release(fmt.Sprintf("Unreachable%d.Release-GRP", i), 10*mb))
 		require.Equal(t, http.StatusCreated, status, body)
 	}
 
@@ -284,8 +287,9 @@ func TestSchedulerType(t *testing.T) {
 		busyQbit.SetActiveDownloads(fakeqbit.Torrent{Hash: "a", Name: "Busy", Size: 100 * mb, AmountLeft: 90 * mb, Progress: 0.1, ETA: 3600})
 		e.WaitReady(t, busy, idle)
 
-		for range 4 {
-			tk := e.release("RoundRobin.Release-GRP", 10*mb)
+		// distinct releases, so each is a new task rather than a redelivery
+		for i := range 4 {
+			tk := e.release(fmt.Sprintf("RoundRobin%d.Release-GRP", i), 10*mb)
 			tk.SchedulerType = "round_robin"
 
 			status, body := e.Webhook(t, tk)

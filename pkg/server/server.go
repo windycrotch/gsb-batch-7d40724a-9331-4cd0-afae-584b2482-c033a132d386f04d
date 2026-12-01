@@ -59,6 +59,10 @@ type Service struct {
 	// roundRobin is shared by every task so the turn carries over.
 	roundRobin *scheduler.RoundRobin
 
+	// delivered keeps the task events each node already accepted, so a
+	// redelivered webhook cannot add the same task to the same node twice.
+	delivered deliveryLedger
+
 	log zerolog.Logger
 }
 
@@ -511,45 +515,73 @@ func (s *Service) SendWork(ctx context.Context, te task.Event) error {
 
 	fetcher := errgroup.Group{}
 
-	var succeeded atomic.Int64
+	// succeeded accepted the task this dispatch, skipped already had it from
+	// an earlier dispatch of the same webhook, failed did not accept it.
+	var succeeded, skipped, failed atomic.Int64
+	// nodeErrors holds one message per node that did not accept the task, so
+	// an all-failed webhook can say why each one failed.
+	var nodeErrors sync.Map
 
 	// post to worker nodes
 	for _, n := range nodes {
+		// capture the node's generation: a deregister, reload-removal or
+		// re-register that lands before delivery must keep this task off it
+		epoch := n.Epoch()
+
 		subLogger := l.With().Str("node", n.Name).Logger()
 
 		fetcher.Go(func() error {
+			commit, dup := s.delivered.claim(te.Task.ID, n.Name)
+			if dup {
+				skipped.Add(1)
+				subLogger.Info().Msg("node already accepted this task, skipping redelivery")
+				return nil
+			}
+
 			subLogger.Debug().Msgf("sending task to: %s", n.Name)
 
 			taskCtx, cancel := context.WithTimeout(ctx, s.TaskTimeout)
 			defer cancel()
 
-			if err := n.StartTask(taskCtx, &te); err != nil {
+			err := n.StartTask(taskCtx, epoch, &te)
+			if err != nil {
+				commit(false)
+				failed.Add(1)
+				nodeErrors.Store(n.Name, err)
 				subLogger.Error().Err(err).Msgf("error could not send task to node: %s", n.Name)
 				return err
 			}
 
-			subLogger.Info().Msgf("successfully sent task to %s", n.Name)
-
+			commit(true)
 			succeeded.Add(1)
+			subLogger.Info().Msgf("successfully sent task to %s", n.Name)
 
 			return nil
 		})
 	}
 
 	// wait for every node, then apply best-effort semantics: the task is
-	// considered scheduled as long as at least one node accepted it.
-	err = fetcher.Wait()
+	// considered scheduled as long as at least one node has it, whether it
+	// accepted it now or already had it from an earlier dispatch.
+	waitErr := fetcher.Wait()
 
-	ok := succeeded.Load()
-	if ok == 0 {
-		l.Error().Err(err).Msg("error sending task: all nodes failed")
-		return errors.Wrap(err, "failed to send task to any node")
+	accepted := succeeded.Load() + skipped.Load()
+	if accepted == 0 {
+		reasons := make([]string, 0, len(nodes))
+		nodeErrors.Range(func(name, value any) bool {
+			reasons = append(reasons, fmt.Sprintf("%s: %v", name, value))
+			return true
+		})
+		slices.Sort(reasons)
+
+		l.Error().Err(waitErr).Msgf("error sending task: all %d nodes failed", len(nodes))
+		return errors.Errorf("failed to send task to any node (%s)", strings.Join(reasons, "; "))
 	}
 
-	if err != nil {
-		l.Warn().Err(err).Msgf("scheduled download on %d/%d nodes; some nodes failed", ok, len(nodes))
+	if failCount := failed.Load(); failCount > 0 {
+		l.Warn().Msgf("scheduled download on %d/%d nodes; %d failed, %d already had it", accepted, len(nodes), failCount, skipped.Load())
 	} else {
-		l.Info().Msgf("successfully scheduled download on %d nodes", ok)
+		l.Info().Msgf("successfully scheduled download on %d nodes", accepted)
 	}
 
 	return nil

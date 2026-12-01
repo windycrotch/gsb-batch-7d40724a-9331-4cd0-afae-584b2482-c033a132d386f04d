@@ -1,6 +1,8 @@
 package task
 
 import (
+	"crypto/sha1"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,4 +36,32 @@ func NewEvent() Event {
 		Timestamp: time.Now().UTC(),
 		Task:      Task{},
 	}
+}
+
+// StableID returns a deterministic identifier for the task's content, so a
+// redelivered webhook — the same torrent from the same source — maps to the
+// same ID even though autobrr's payload carries no id. It is derived from the
+// download URL (which includes the tracker passkey and identifies the
+// torrent), the name and the indexer. A task that already has an ID keeps it.
+func (t Task) StableID() uuid.UUID {
+	if t.ID != uuid.Nil {
+		return t.ID
+	}
+
+	var b strings.Builder
+	b.WriteString(t.DownloadURL)
+	b.WriteByte('|')
+	b.WriteString(t.Name)
+	b.WriteByte('|')
+	b.WriteString(t.Indexer)
+
+	sum := sha1.Sum([]byte(b.String()))
+
+	// a version-5-like UUID built from the hash; any 16 bytes are a valid UUID
+	var id uuid.UUID
+	copy(id[:], sum[:])
+	id[6] = (id[6] & 0x0f) | 0x50 // version 5
+	id[8] = (id[8] & 0x3f) | 0x80 // RFC 4122 variant
+
+	return id
 }

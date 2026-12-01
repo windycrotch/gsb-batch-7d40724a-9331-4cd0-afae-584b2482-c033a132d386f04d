@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,6 +76,13 @@ type Service struct {
 
 	// serveCtx is the ctx of the running Serve, see baseContext.
 	serveCtx context.Context
+
+	// draining flips on at the start of shutdown, before deregistering. New
+	// tasks are refused with ErrShuttingDown while in-flight ones finish.
+	draining atomic.Bool
+	// tasks makes a task id idempotent: a repeated task is answered without
+	// adding the torrent to a client a second time.
+	tasks taskGuard
 
 	// reloadM serializes reloads and guards the dir usage loop fields.
 	reloadM          sync.Mutex
@@ -196,7 +204,10 @@ func (s *Service) Serve(ctx context.Context, ln net.Listener, reload <-chan stru
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
 
-	// deregister first so the server stops sending tasks while in-flight ones finish
+	// stop accepting tasks first, then deregister so the server stops sending
+	// more, while the in-flight requests get the rest of shutdownTimeout
+	s.draining.Store(true)
+
 	deregisterErr := s.Deregister(shutdownCtx)
 
 	shutdownErr := srv.Shutdown(shutdownCtx)
@@ -585,7 +596,34 @@ func (s *Service) Healthcheck(ctx context.Context) error {
 // the add fails it tries the next client, and fails only when every client
 // failed. It gives up when ctx is done, e.g. the server stopped waiting, or
 // after TaskTimeout.
+//
+// A task is handled at most once: a task ID that already succeeded returns
+// success without touching a client, and one that is still in flight is
+// refused. After shutdown starts, new tasks are refused with ErrShuttingDown.
 func (s *Service) StartTask(ctx context.Context, t task.Task) error {
+	if s.draining.Load() {
+		return ErrShuttingDown
+	}
+
+	finish, err := s.tasks.acquire(t)
+	if err != nil {
+		return err
+	}
+
+	// nil finish means the task already succeeded on this agent
+	if finish == nil {
+		log.Ctx(ctx).Info().Msgf("task %s already handled, ignoring duplicate", t.ID)
+		return nil
+	}
+
+	err = s.runTask(ctx, t)
+	finish(err)
+
+	return err
+}
+
+// runTask is the idempotency-guarded body of StartTask.
+func (s *Service) runTask(ctx context.Context, t task.Task) error {
 	ctx, cancel := context.WithTimeout(ctx, s.TaskTimeout)
 	defer cancel()
 

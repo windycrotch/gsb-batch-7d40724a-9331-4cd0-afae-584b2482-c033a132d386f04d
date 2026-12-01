@@ -155,6 +155,11 @@ func (s *APIServer) Handler() http.Handler {
 						return
 					}
 
+					// autobrr's payload has no id, so derive one from the task
+					// content: a redelivered webhook then keeps the same task id
+					// and is deduplicated instead of added again
+					te.Task.ID = te.Task.StableID()
+
 					// detach from the request so dispatch isn't cancelled if the
 					// caller disconnects, while still carrying request values.
 					ctx := context.WithoutCancel(r.Context())

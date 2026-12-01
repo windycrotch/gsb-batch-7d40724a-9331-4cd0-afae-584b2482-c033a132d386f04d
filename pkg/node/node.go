@@ -9,7 +9,15 @@ import (
 	"github.com/autobrr/distribrr/pkg/agent"
 	"github.com/autobrr/distribrr/pkg/stats"
 	"github.com/autobrr/distribrr/pkg/task"
+
+	"github.com/pkg/errors"
 )
+
+// ErrNodeNotCurrent is returned by StartTask when the node changed after the
+// caller selected it: it was marked REMOVED (deregister or a config reload), or
+// it re-registered with another address or token. Such a node must not receive
+// a task picked for the node it was at selection time.
+var ErrNodeNotCurrent = errors.New("node changed after the task was scheduled for it")
 
 type Status string
 
@@ -35,6 +43,10 @@ type Node struct {
 	status Status
 	labels map[string]string
 	client *agent.Client
+	// epoch bumps whenever the node could no longer take a task picked for an
+	// earlier view of it: entering REMOVED, or a new addr/token on Update.
+	// Callers capture it at selection time and pass it back to StartTask.
+	epoch uint64
 }
 
 func NewNode(name string, clientAddr string, token string, role string) *Node {
@@ -92,11 +104,30 @@ func (n *Node) Status() Status {
 	return n.status
 }
 
+// SetStatus sets the node status. Any transition into or out of REMOVED bumps
+// the epoch: a task selected before a deregister/reload cannot be delivered to
+// the removed node, and an epoch captured while removed stays invalid after
+// the node registers again.
 func (n *Node) SetStatus(status Status) {
 	n.m.Lock()
 	defer n.m.Unlock()
 
+	if (status == StatusRemoved) != (n.status == StatusRemoved) {
+		n.epoch++
+	}
+
 	n.status = status
+}
+
+// Epoch returns the node's current generation. It changes whenever the node
+// becomes unable to take a task picked for an earlier view (REMOVED, or an
+// addr/token change), so callers can detect that change between selection and
+// delivery.
+func (n *Node) Epoch() uint64 {
+	n.m.RLock()
+	defer n.m.RUnlock()
+
+	return n.epoch
 }
 
 // SetHealth records a health check result. It never overrides REMOVED: a
@@ -144,13 +175,19 @@ func (n *Node) SetStats(st stats.Stats) {
 }
 
 // Update points the node at a new address and token and replaces its labels.
-// The agent client is bound to addr and token, so it is rebuilt.
-// Status is left untouched; callers decide whether the node is ready.
+// The agent client is bound to addr and token, so it is rebuilt. A new addr or
+// token bumps the epoch: a task selected for the old agent must not land on
+// the agent that re-registered at the new address. Status is left untouched;
+// callers decide whether the node is ready.
 func (n *Node) Update(addr string, token string, labels map[string]string) {
 	client := agent.NewClient(addr, n.Name, token)
 
 	n.m.Lock()
 	defer n.m.Unlock()
+
+	if addr != n.addr || token != n.token {
+		n.epoch++
+	}
 
 	n.addr = addr
 	n.token = token
@@ -158,15 +195,30 @@ func (n *Node) Update(addr string, token string, labels map[string]string) {
 	n.client = client
 }
 
-func (n *Node) getClient() *agent.Client {
+// currentClient returns the node's agent client when the node still matches the
+// view the caller selected (same epoch and not REMOVED). It returns
+// ErrNodeNotCurrent otherwise, without touching the agent.
+func (n *Node) currentClient(epoch uint64) (*agent.Client, error) {
 	n.m.RLock()
 	defer n.m.RUnlock()
 
-	return n.client
+	if n.status == StatusRemoved || n.epoch != epoch {
+		return nil, errors.Wrapf(ErrNodeNotCurrent, "node %s (status %s)", n.Name, n.status)
+	}
+
+	return n.client, nil
 }
 
-func (n *Node) StartTask(ctx context.Context, te *task.Event) error {
-	if err := n.getClient().StartTask(ctx, te); err != nil {
+// StartTask sends te to the agent when the node still matches the view the
+// caller selected (the epoch captured with Epoch at selection time). A node
+// removed or re-registered since then is rejected without a request.
+func (n *Node) StartTask(ctx context.Context, epoch uint64, te *task.Event) error {
+	client, err := n.currentClient(epoch)
+	if err != nil {
+		return err
+	}
+
+	if err := client.StartTask(ctx, te); err != nil {
 		return err
 	}
 
@@ -174,17 +226,29 @@ func (n *Node) StartTask(ctx context.Context, te *task.Event) error {
 }
 
 func (n *Node) HealthCheck(ctx context.Context) error {
-	return n.getClient().HealthCheck(ctx)
+	n.m.RLock()
+	client := n.client
+	n.m.RUnlock()
+
+	return client.HealthCheck(ctx)
 }
 
 func (n *Node) VerifyToken(ctx context.Context) error {
-	return n.getClient().VerifyToken(ctx)
+	n.m.RLock()
+	client := n.client
+	n.m.RUnlock()
+
+	return client.VerifyToken(ctx)
 }
 
 // GetStats fetches fresh stats from the agent and stores them. The returned
 // value belongs to the caller.
 func (n *Node) GetStats(ctx context.Context) (*stats.Stats, error) {
-	nodeStats, err := n.getClient().GetStats(ctx)
+	n.m.RLock()
+	client := n.client
+	n.m.RUnlock()
+
+	nodeStats, err := client.GetStats(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +265,11 @@ func (n *Node) GetLabels(ctx context.Context) (map[string]string, error) {
 		return labels, nil
 	}
 
-	labels, err := n.getClient().GetLabels(ctx)
+	n.m.RLock()
+	client := n.client
+	n.m.RUnlock()
+
+	labels, err := client.GetLabels(ctx)
 	if err != nil {
 		return nil, err
 	}

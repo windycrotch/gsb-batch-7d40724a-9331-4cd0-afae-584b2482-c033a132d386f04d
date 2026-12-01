@@ -106,6 +106,9 @@ func (s *APIServer) Handler() http.Handler {
 							status = http.StatusInsufficientStorage
 						case errors.Is(err, ErrNoReadyClients):
 							status = http.StatusServiceUnavailable
+						case errors.Is(err, ErrShuttingDown), errors.Is(err, ErrTaskInFlight):
+							// not queuing: the agent is draining or already on it
+							status = http.StatusServiceUnavailable
 						}
 
 						render.Status(r, status)

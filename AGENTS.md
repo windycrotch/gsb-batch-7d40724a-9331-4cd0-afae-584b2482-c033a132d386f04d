@@ -57,7 +57,13 @@ restart on both; a bad file is logged and the old config kept.
 
 ### Server (manager): `pkg/server`, default port 7422
 - autobrr posts to `POST /api/v1/tasks?apikey=TOKEN`. The body is a bare `task.Task` (see README for the webhook payload).
-- `SendWork` -> `selectWorkers` -> `node.StartTask` on each chosen agent concurrently. Best-effort: the task counts as scheduled if at least one agent accepts it. Otherwise autobrr gets 502 with a per-node rejection summary (`summarizeRejections`).
+  It has no id, so the handler sets `Task.ID` from `Task.StableID` (a hash of download url, name and indexer); a redelivered
+  webhook then keeps the same id.
+- `SendWork` -> `selectWorkers` -> `node.StartTask` on each chosen agent concurrently. Best-effort: the task counts as scheduled if at least one agent accepts it (or already has it from an earlier dispatch). Otherwise autobrr gets 502 with a per-node rejection summary (`summarizeRejections`).
+- A `deliveryLedger` (keyed by task id + node name) makes a task idempotent per node: a redelivered webhook is skipped
+  on nodes that already accepted it, while failed deliveries are released so they can be retried. Each node also carries
+  an `epoch` captured at selection time; `StartTask` refuses (`node.ErrNodeNotCurrent`) any node that entered `REMOVED` or
+  changed addr/token since selection, so a deregister, reload-removal or re-registration can never receive a stale task.
 - Agents self-register at `POST /api/v1/node/register`. `OnRegister` verifies the agent's token by calling back to it,
   then **saves the node to the server's own config file** before updating memory. The server config is mutable state,
   not just input. `writeFileAtomic` replaces it through a temp file and a rename, and writes in place when it cannot
@@ -78,6 +84,10 @@ restart on both; a bad file is logged and the old config kept.
 ### Agent (worker): `pkg/agent`, default port 7430
 - Runs next to qBittorrent with access to its storage paths. `Register()` retries every 10s until `Join` succeeds.
 - Endpoints: `POST /api/v1/tasks`, `/api/v1/stats`, `/api/v1/labels`, `/api/v1/verify` (all auth-gated).
+- `StartTask` is idempotent through a `taskGuard` keyed by task id: a task that already succeeded returns 201 without
+  touching a client, an overlapping request gets 503 `ErrTaskInFlight`, and only successes are remembered so a real
+  failure can be retried. On graceful shutdown the agent sets `draining` before deregistering; new tasks then get 503
+  `ErrShuttingDown` instead of queuing, while in-flight requests run to completion during `Shutdown`.
 - Host stats come from `/proc` via goprocinfo and disk stats from `statfs` (`pkg/stats`), so the agent is effectively Linux-only.
 
 ### Client readiness and storage (`pkg/agent/agent.go`)
