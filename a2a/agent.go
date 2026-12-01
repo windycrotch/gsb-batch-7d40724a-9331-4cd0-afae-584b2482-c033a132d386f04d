@@ -1,0 +1,196 @@
+// Copyright 2025 The A2A Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package a2a
+
+// AgentCapabilities define optional capabilities supported by an agent.
+type AgentCapabilities struct {
+	// Extensions is a list of protocol extensions supported by the agent.
+	Extensions []AgentExtension `json:"extensions,omitempty" yaml:"extensions,omitempty" mapstructure:"extensions,omitempty"`
+
+	// PushNotifications indicates if the agent supports sending push notifications for asynchronous task updates.
+	PushNotifications bool `json:"pushNotifications" yaml:"pushNotifications" mapstructure:"pushNotifications"`
+
+	// Streaming indicates if the agent supports streaming responses.
+	Streaming bool `json:"streaming" yaml:"streaming" mapstructure:"streaming"`
+
+	// ExtendedAgentCard indicates if the agent supports providing an extended agent card when authenticated.
+	ExtendedAgentCard bool `json:"extendedAgentCard,omitempty" yaml:"extendedAgentCard,omitempty" mapstructure:"extendedAgentCard,omitempty"`
+}
+
+// AgentCard is a self-describing manifest for an agent. It provides essential
+// metadata including the agent's identity, capabilities, skills, supported
+// communication methods, and security requirements.
+type AgentCard struct {
+	// SupportedInterfaces is a list of supported transport, protocol and URL combinations.
+	// This allows agents to expose multiple transports, potentially at different URLs.
+	//
+	// Best practices:
+	// - MUST include all supported transports.
+	// - MUST accurately declare the transport available at each URL
+	// - MAY reuse URLs if multiple transports are available at the same endpoint
+	//
+	// Clients can select any interface from this list based on their transport capabilities
+	// and preferences. This enables transport negotiation and fallback scenarios.
+	SupportedInterfaces []*AgentInterface `json:"supportedInterfaces" yaml:"supportedInterfaces" mapstructure:"supportedInterfaces"`
+
+	// Capabilities is a declaration of optional capabilities supported by the agent.
+	Capabilities AgentCapabilities `json:"capabilities" yaml:"capabilities" mapstructure:"capabilities"`
+
+	// DefaultInputModes a default set of supported input MIME types for all skills, which can be
+	// overridden on a per-skill basis.
+	DefaultInputModes []string `json:"defaultInputModes" yaml:"defaultInputModes" mapstructure:"defaultInputModes"`
+
+	// DefaultOutputModes is a default set of supported output MIME types for all skills, which can be
+	// overridden on a per-skill basis.
+	DefaultOutputModes []string `json:"defaultOutputModes" yaml:"defaultOutputModes" mapstructure:"defaultOutputModes"`
+
+	// Description is a human-readable description of the agent, assisting users and other agents
+	// in understanding its purpose.
+	Description string `json:"description" yaml:"description" mapstructure:"description"`
+
+	// DocumentationURL is an optional URL to the agent's documentation.
+	DocumentationURL string `json:"documentationUrl,omitempty" yaml:"documentationUrl,omitempty" mapstructure:"documentationUrl,omitempty"`
+
+	// IconURL is an optional URL to an icon for the agent.
+	IconURL string `json:"iconUrl,omitempty" yaml:"iconUrl,omitempty" mapstructure:"iconUrl,omitempty"`
+
+	// Name is a human-readable name for the agent.
+	Name string `json:"name" yaml:"name" mapstructure:"name"`
+
+	// Provider contains information about the agent's service provider.
+	Provider *AgentProvider `json:"provider,omitempty" yaml:"provider,omitempty" mapstructure:"provider,omitempty"`
+
+	// SecurityRequirements is a list of security requirement objects that apply to all agent interactions.
+	SecurityRequirements SecurityRequirementsOptions `json:"securityRequirements,omitempty" yaml:"securityRequirements,omitempty" mapstructure:"securityRequirements,omitempty"`
+
+	// SecuritySchemes is a declaration of the security schemes available to authorize requests. The key
+	// is the scheme name. Follows the OpenAPI 3.0 Security Scheme Object.
+	SecuritySchemes NamedSecuritySchemes `json:"securitySchemes,omitempty" yaml:"securitySchemes,omitempty" mapstructure:"securitySchemes,omitempty"`
+
+	// Signatures is a list of JSON Web Signatures computed for this AgentCard.
+	Signatures []AgentCardSignature `json:"signatures,omitempty" yaml:"signatures,omitempty" mapstructure:"signatures,omitempty"`
+
+	// Skills is the set of skills, or distinct capabilities, that the agent can perform.
+	Skills []AgentSkill `json:"skills" yaml:"skills" mapstructure:"skills"`
+
+	// Version is the agent's own version number. The format is defined by the provider.
+	Version string `json:"version" yaml:"version" mapstructure:"version"`
+}
+
+// AgentCardSignature represents a JWS signature of an AgentCard.
+// This follows the JSON format of an RFC 7515 JSON Web Signature (JWS).
+type AgentCardSignature struct {
+	// Header is the unprotected JWS header values.
+	Header map[string]any `json:"header,omitempty" yaml:"header,omitempty" mapstructure:"header,omitempty"`
+
+	// Protected is a JWS header for the signature. This is a Base64url-encoded JSON object, as per RFC 7515.
+	Protected string `json:"protected" yaml:"protected" mapstructure:"protected"`
+
+	// Signature is the computed signature, Base64url-encoded.
+	Signature string `json:"signature" yaml:"signature" mapstructure:"signature"`
+}
+
+// AgentExtension is a declaration of a protocol extension supported by an Agent.
+type AgentExtension struct {
+	// Description is an optional human-readable description of how this agent uses the extension.
+	Description string `json:"description,omitempty" yaml:"description,omitempty" mapstructure:"description,omitempty"`
+
+	// Params are optional, extension-specific configuration parameters.
+	Params map[string]any `json:"params,omitempty" yaml:"params,omitempty" mapstructure:"params,omitempty"`
+
+	// Required indicates if the client must understand and comply with the extension's
+	// requirements to interact with the agent.
+	Required bool `json:"required,omitempty" yaml:"required,omitempty" mapstructure:"required,omitempty"`
+
+	// URI is the unique URI identifying the extension.
+	URI string `json:"uri,omitempty" yaml:"uri,omitempty" mapstructure:"uri,omitempty"`
+}
+
+// AgentInterface declares a combination of a target URL and a transport protocol for interacting
+// with the agent.
+// This allows agents to expose the same functionality over multiple transport mechanisms.
+type AgentInterface struct {
+	// URL is the URL where this interface is available.
+	URL string `json:"url" yaml:"url" mapstructure:"url"`
+
+	// ProtocolBinding is the protocol binding supported at this URL.
+	// This is an open form string, to be easily extended for other protocol bindings.
+	ProtocolBinding TransportProtocol `json:"protocolBinding" yaml:"protocolBinding" mapstructure:"protocolBinding"`
+
+	// Tenant is an optional ID of the agent owner.
+	Tenant string `json:"tenant,omitempty" yaml:"tenant,omitempty" mapstructure:"tenant,omitempty"`
+
+	// ProtocolVersion is the version of the A2A protocol this interface exposes.
+	ProtocolVersion ProtocolVersion `json:"protocolVersion" yaml:"protocolVersion" mapstructure:"protocolVersion"`
+}
+
+// NewAgentInterface creates a new [AgentInterface] with the provided URL and protocol binding.
+func NewAgentInterface(url string, protocolBinding TransportProtocol) *AgentInterface {
+	return &AgentInterface{URL: url, ProtocolBinding: protocolBinding, ProtocolVersion: Version}
+}
+
+// AgentProvider represents the service provider of an agent.
+type AgentProvider struct {
+	// Org is the name of the agent provider's organization.
+	Org string `json:"organization" yaml:"organization" mapstructure:"organization"`
+
+	// URL is a URL for the agent provider's website or relevant documentation.
+	URL string `json:"url" yaml:"url" mapstructure:"url"`
+}
+
+// AgentSkill represents a distinct capability or function that an agent can perform.
+type AgentSkill struct {
+	// Description is a detailed description of the skill, intended to help clients or users
+	// understand its purpose and functionality.
+	Description string `json:"description" yaml:"description" mapstructure:"description"`
+
+	// Examples are prompts or scenarios that this skill can handle. Provides a hint to
+	// the client on how to use the skill.
+	Examples []string `json:"examples,omitempty" yaml:"examples,omitempty" mapstructure:"examples,omitempty"`
+
+	// ID is a unique identifier for the agent's skill.
+	ID string `json:"id" yaml:"id" mapstructure:"id"`
+
+	// InputModes is the set of supported input MIME types for this skill, overriding the agent's defaults.
+	InputModes []string `json:"inputModes,omitempty" yaml:"inputModes,omitempty" mapstructure:"inputModes,omitempty"`
+
+	// Name is a human-readable name for the skill.
+	Name string `json:"name" yaml:"name" mapstructure:"name"`
+
+	// OutputModes is the set of supported output MIME types for this skill, overriding the agent's defaults.
+	OutputModes []string `json:"outputModes,omitempty" yaml:"outputModes,omitempty" mapstructure:"outputModes,omitempty"`
+
+	// SecurityRequirements is a map of schemes necessary for the agent to leverage this skill.
+	// As in the overall AgentCard.security, this list represents a logical OR of
+	// security requirement objects.
+	// Each object is a set of security schemes that must be used together (a logical AND).
+	SecurityRequirements SecurityRequirementsOptions `json:"securityRequirements,omitempty" yaml:"securityRequirements,omitempty" mapstructure:"securityRequirements,omitempty"`
+
+	// Tags is a set of keywords describing the skill's capabilities.
+	Tags []string `json:"tags" yaml:"tags" mapstructure:"tags"`
+}
+
+// TransportProtocol represents a transport protocol which a client and an agent can use
+// for communication. Custom protocols are allowed and the type MUST NOT be treated as an enum.
+type TransportProtocol string
+
+const (
+	// TransportProtocolJSONRPC defines the JSON-RPC transport protocol.
+	TransportProtocolJSONRPC TransportProtocol = "JSONRPC"
+	// TransportProtocolGRPC defines the gRPC transport protocol.
+	TransportProtocolGRPC TransportProtocol = "GRPC"
+	// TransportProtocolHTTPJSON defines the HTTP+JSON transport protocol.
+	TransportProtocolHTTPJSON TransportProtocol = "HTTP+JSON"
+)
