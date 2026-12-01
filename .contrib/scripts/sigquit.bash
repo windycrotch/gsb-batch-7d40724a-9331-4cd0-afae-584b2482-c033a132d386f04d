@@ -1,2 +1,2 @@
 #!/usr/local/bin/bash
-kill -SIGTQUIT $(ps aux | grep -i 'goomba server start' | grep -v grep | awk '{print $2}')
+kill -SIGQUIT $(ps aux | grep -i 'goomba server start' | grep -v grep | awk '{print $2}')

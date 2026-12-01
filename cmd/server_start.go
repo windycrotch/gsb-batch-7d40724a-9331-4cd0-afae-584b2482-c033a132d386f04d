@@ -26,8 +26,8 @@ import (
 var ServerStartCommand = &cli.Command{
 	Name:             "start",
 	ShortDescription: "Start a Goomba server",
-	LongDescription: `start command starts a Goomba server 
-  node and runs until an interrupt is received. The server represents a single 
+	LongDescription: `start command starts a Goomba server
+  node and runs until an interrupt is received. The server represents a single
   node in a cluster.`,
 	Run: func(c *cli.Command) error {
 		// get server default configuration
@@ -36,10 +36,13 @@ var ServerStartCommand = &cli.Command{
 		// create a new server
 		s := server.NewServer(serverConfig)
 
-		// start the server
-		go func() {
-			_ = s.Start()
-		}()
+		// start the server. Start is non blocking: it starts the registered
+		// services (rolling back on failure) and installs the signal handler.
+		// A startup failure is reported back to the caller so the process
+		// exits with a non zero status instead of hiding a half started node.
+		if err := s.Start(); err != nil {
+			return err
+		}
 
 		// TODO: Handle server events?
 		select {}
