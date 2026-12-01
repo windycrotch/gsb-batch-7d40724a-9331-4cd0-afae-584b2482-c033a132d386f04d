@@ -1,6 +1,7 @@
 package confluence
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -42,6 +43,53 @@ type Handler struct {
 	mux         http.ServeMux
 	initOnce    sync.Once
 	torrentRefs refclose.RefPool
+
+	// Serializes uploads per info-hash so concurrent uploads of the same content don't clean up
+	// or publish each other's pieces/metainfo. Uploads of different content never contend.
+	uploadLocksMu sync.Mutex
+	uploadLocks   map[metainfo.Hash]*uploadLock
+}
+
+// A per-info-hash mutual exclusion lock for uploads. refs counts holders and waiters so the map
+// entry can be dropped once nobody is interested in it.
+type uploadLock struct {
+	sem  chan struct{}
+	refs int
+}
+
+// Acquires the upload lock for the given info-hash. Waiting for the lock respects ctx, so a
+// canceled request doesn't linger behind a long upload of the same content.
+func (h *Handler) lockUpload(ctx context.Context, ih metainfo.Hash) (unlock func(), err error) {
+	h.uploadLocksMu.Lock()
+	if h.uploadLocks == nil {
+		h.uploadLocks = make(map[metainfo.Hash]*uploadLock)
+	}
+	l, ok := h.uploadLocks[ih]
+	if !ok {
+		l = &uploadLock{sem: make(chan struct{}, 1)}
+		h.uploadLocks[ih] = l
+	}
+	l.refs++
+	h.uploadLocksMu.Unlock()
+	select {
+	case l.sem <- struct{}{}:
+		return func() {
+			<-l.sem
+			h.releaseUploadLock(ih, l)
+		}, nil
+	case <-ctx.Done():
+		h.releaseUploadLock(ih, l)
+		return nil, ctx.Err()
+	}
+}
+
+func (h *Handler) releaseUploadLock(ih metainfo.Hash, l *uploadLock) {
+	h.uploadLocksMu.Lock()
+	defer h.uploadLocksMu.Unlock()
+	l.refs--
+	if l.refs == 0 {
+		delete(h.uploadLocks, ih)
+	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

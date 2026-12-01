@@ -22,6 +22,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/net/websocket"
 )
 
@@ -289,8 +290,13 @@ func (h *Handler) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	names := r.MultipartForm.Value["name"]
+	if len(names) == 0 {
+		http.Error(w, "missing name in multipart form", http.StatusBadRequest)
+		return
+	}
 	info := metainfo.Info{
-		Name: r.MultipartForm.Value["name"][0],
+		Name: names[0],
 	}
 	//spew.Dump(r.MultipartForm)
 	files := r.MultipartForm.File["files"]
@@ -339,23 +345,51 @@ func (h *Handler) uploadHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	generatePiecesErr := <-generatePiecesErrChan
 	if generatePiecesErr != nil {
-		panic(generatePiecesErr)
+		http.Error(w, fmt.Sprintf("generating pieces: %s", generatePiecesErr), http.StatusInternalServerError)
+		return
 	}
 	mi := metainfo.MetaInfo{
 		InfoBytes:    bencode.MustMarshal(info),
 		CreatedBy:    "anacrolix/confluence upload",
 		CreationDate: time.Now().Unix(),
 	}
-	// Save before running Handler.ModifyUploadMetainfo, because the modifications may be unique to different runs of confluence.
-	err = h.saveMetaInfo(mi, mi.HashInfoBytes())
+	ih := mi.HashInfoBytes()
+	// Serialize uploads of the same content so that one request's failure or cancellation can't
+	// remove pieces another request of the same torrent is relying on. Uploads of different
+	// content use different infohashes and remain fully concurrent.
+	unlockUpload, err := h.lockUpload(r.Context(), ih)
 	if err != nil {
-		err = fmt.Errorf("saving metainfo: %w", err)
-		log.Printf("error uploading: %v", err)
+		http.Error(w, fmt.Sprintf("waiting to upload: %s", err), httptoo.StatusClientCancelledRequest)
+		return
 	}
-	err = h.storeUploadPieces(r.Context(), &info, mi.HashInfoBytes(), files)
+	defer unlockUpload()
+	// The metainfo is only published once every piece is durably stored. Until then the upload is
+	// invisible to /data, so a failure or cancellation can't leave a metainfo that /data would
+	// treat as complete (and then block forever waiting on pieces that will never arrive).
+	err = h.storeUploadPieces(r.Context(), &info, ih, files)
 	if err != nil {
 		err = fmt.Errorf("storing upload pieces: %w", err)
 		log.Printf("error uploading: %v", err)
+		status := http.StatusInternalServerError
+		if r.Context().Err() != nil {
+			status = httptoo.StatusClientCancelledRequest
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	// Only save the metainfo after the pieces are in place. On cancellation we skip this so the
+	// request is never registered as downloadable.
+	if r.Context().Err() != nil {
+		http.Error(w, "upload canceled", httptoo.StatusClientCancelledRequest)
+		return
+	}
+	// Save before running Handler.ModifyUploadMetainfo, because the modifications may be unique to different runs of confluence.
+	err = h.saveMetaInfo(mi, ih)
+	if err != nil {
+		err = fmt.Errorf("saving metainfo: %w", err)
+		log.Printf("error uploading: %v", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 	if f := h.ModifyUploadMetainfo; f != nil {
 		f(&mi)
@@ -380,6 +414,9 @@ func writeMultipartFiles(w io.Writer, fhs []*multipart.FileHeader) error {
 	return nil
 }
 
+// Writes the uploaded file contents to the torrent's piece storage and marks each piece complete.
+// If the request is canceled, writing stops promptly and the pieces this upload created are removed
+// so no partial upload can masquerade as a complete torrent.
 func (h *Handler) storeUploadPieces(
 	ctx context.Context,
 	info *metainfo.Info,
@@ -401,26 +438,62 @@ func (h *Handler) storeUploadPieces(
 		w.CloseWithError(err)
 	}()
 	defer r.Close()
+	// Unblock any in-progress read of the pipe as soon as the request is canceled, so a client
+	// disconnect stops piece writing without waiting for the rest of the body to be processed.
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		r.CloseWithError(ctx.Err())
+	})
+	defer stopInterrupt()
+	var (
+		// Pieces this upload wrote. Safe to roll back if the upload doesn't finish.
+		writtenInThisUpload []storage.Piece
+	)
+	defer func() {
+		if err == nil {
+			return
+		}
+		// Best-effort rollback of the pieces we wrote. MarkNotComplete removes their data so a
+		// later re-upload isn't mistaken for one that already completed.
+		for i := len(writtenInThisUpload) - 1; i >= 0; i-- {
+			_ = writtenInThisUpload[i].MarkNotComplete()
+		}
+	}()
 	buf := make([]byte, info.PieceLength)
-pieces:
 	for pieceIndex := 0; ; pieceIndex++ {
-		numRead, err := io.ReadFull(r, buf)
-		switch err {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = fmt.Errorf("upload canceled after piece %v: %w", pieceIndex, ctxErr)
+			return
+		}
+		numRead, readErr := io.ReadFull(r, buf)
+		switch readErr {
 		default:
-			return fmt.Errorf("reading piece %v: %w", pieceIndex, err)
+			err = fmt.Errorf("reading piece %v: %w", pieceIndex, readErr)
+			return
 		case io.EOF:
-			break pieces
+			// Roll back if the request was canceled after the last piece was read, so a canceled
+			// upload never leaves pieces behind as if it had completed.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = fmt.Errorf("upload canceled after piece %v: %w", pieceIndex-1, ctxErr)
+				return
+			}
+			return nil
 		case nil, io.ErrUnexpectedEOF:
 		}
 		pieceStorage := torrentStorage.Piece(info.Piece(pieceIndex))
-		numWritten, err := pieceStorage.WriteAt(buf[:numRead], 0)
-		if numWritten != numRead {
-			return fmt.Errorf("writing piece %v: %w", pieceIndex, err)
+		if completion := pieceStorage.Completion(); completion.Ok && completion.Complete {
+			// Already stored, such as by an earlier successful upload of this exact content. Don't
+			// rewrite it, and don't delete it if this attempt fails.
+			continue
 		}
-		err = pieceStorage.MarkComplete()
-		if err != nil {
-			return fmt.Errorf("marking piece %v complete: %w", pieceIndex, err)
+		numWritten, writeErr := pieceStorage.WriteAt(buf[:numRead], 0)
+		if writeErr != nil || numWritten != numRead {
+			err = fmt.Errorf("writing piece %v: %w", pieceIndex, writeErr)
+			return
+		}
+		writtenInThisUpload = append(writtenInThisUpload, pieceStorage)
+		if err = pieceStorage.MarkComplete(); err != nil {
+			err = fmt.Errorf("marking piece %v complete: %w", pieceIndex, err)
+			return
 		}
 	}
-	return nil
 }

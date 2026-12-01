@@ -42,18 +42,45 @@ func (h *Handler) saveMetaInfo(mi metainfo.MetaInfo, ih infohash.T) error {
 	if h.MetainfoStorage != nil {
 		return h.MetainfoStorage.Put(key, miBuf.Bytes())
 	}
-	fp := filepath.FromSlash(key)
-	os.MkdirAll(filepath.Dir(fp), 0o750)
-	f, err := os.OpenFile(fp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o660)
+	return writeFileAtomic(filepath.FromSlash(key), miBuf.Bytes())
+}
+
+// Writes data to a temporary file in the destination directory and renames it into place, so
+// readers never observe a partially written file and a failed write leaves no file at all.
+func writeFileAtomic(fp string, data []byte) (err error) {
+	dir := filepath.Dir(fp)
+	err = os.MkdirAll(dir, 0o750)
 	if err != nil {
-		return err
+		return
 	}
-	defer f.Close()
-	_, err = f.Write(miBuf.Bytes())
+	f, err := os.CreateTemp(dir, filepath.Base(fp)+".tmp*")
 	if err != nil {
-		return err
+		return
 	}
-	return f.Close()
+	tmpName := f.Name()
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmpName)
+		}
+	}()
+	_, err = f.Write(data)
+	if err != nil {
+		return
+	}
+	err = f.Sync()
+	if err != nil {
+		return
+	}
+	err = f.Close()
+	if err != nil {
+		return
+	}
+	err = os.Rename(tmpName, fp)
+	if err != nil {
+		os.Remove(tmpName)
+	}
+	return
 }
 
 func ServeTorrent(w http.ResponseWriter, r *http.Request, t *torrent.Torrent) {
