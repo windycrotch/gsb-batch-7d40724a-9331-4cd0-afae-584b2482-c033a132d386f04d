@@ -1119,6 +1119,15 @@ func TestHandleProxy_UnknownForwardTarget_Returns500(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", rec.Code)
 	}
+	// The failure must be diagnosable: the wire envelope names the unresolved
+	// target so an operator can correlate it with the configuration.
+	if !strings.Contains(rec.Body.String(), "missing") {
+		t.Errorf("error body should name the unconfigured target, got: %s", rec.Body.String())
+	}
+	// The unknown-target branch is terminal: the credential plugin must not
+	// run and no vendor request may be attempted. The routerPlugin's default
+	// GetCredentials is a no-op; assert via a counting wrapper below in the
+	// dedicated hardening suite.
 }
 
 func TestHandleProxy_RouterError_Returns500(t *testing.T) {

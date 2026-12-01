@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/cloudblue/chaperone/internal/config"
+	chaperoneCtx "github.com/cloudblue/chaperone/internal/context"
 	"github.com/cloudblue/chaperone/internal/proxy"
 	"github.com/cloudblue/chaperone/sdk"
 )
@@ -25,9 +26,11 @@ import (
 // (AllowList middleware → handleProxy → router branch → ForwardProxy) and
 // assert the forwarding contract:
 //
-//   - The fake "Company B" target receives the request with X-Connect-*
-//     context headers intact, the configured bearer token, and NO trace of
-//     the inbound Authorization.
+//   - The fake "Company B" target receives the request with all X-Connect-*
+//     transaction context headers STRIPPED (the routed branch is mutually
+//     exclusive with credential injection and must not leak platform
+//     metadata), the configured bearer token, and NO trace of the inbound
+//     Authorization. The Connect-Request-ID correlation header survives.
 //   - The fake target's response body, status, and (non-sensitive) headers
 //     reach the client recorder.
 //   - Sensitive headers reflected by the target are stripped before reaching
@@ -173,12 +176,21 @@ func TestForwardIntegration_BearerAuth_FullFlow(t *testing.T) {
 			t.Errorf("status = %d, want 200. body=%s", rec.Code, rec.Body.String())
 		}
 
-		// Inbound context headers propagated.
-		if seenTargetURL != "https://api.vendor.com/v1/foo" {
-			t.Errorf("forwarded X-Connect-Target-URL = %q, want %q", seenTargetURL, "https://api.vendor.com/v1/foo")
+		// Transaction context headers MUST be stripped on the routed branch:
+		// the named target is a different destination and must not receive
+		// the platform's routing/metadata headers (including the original
+		// vendor Target-URL).
+		for _, suffix := range chaperoneCtx.HeaderSuffixes() {
+			hdr := "X-Connect" + suffix
+			if got := seenHeaders.Get(hdr); got != "" {
+				t.Errorf("context header %s leaked to forward target = %q; want stripped", hdr, got)
+			}
 		}
-		if seenVendorID != "vendor-a" {
-			t.Errorf("forwarded X-Connect-Vendor-ID = %q, want %q", seenVendorID, "vendor-a")
+		if seenTargetURL != "" {
+			t.Errorf("forwarded X-Connect-Target-URL = %q; want stripped", seenTargetURL)
+		}
+		if seenVendorID != "" {
+			t.Errorf("forwarded X-Connect-Vendor-ID = %q; want stripped", seenVendorID)
 		}
 		if seenContentType != "application/json" {
 			t.Errorf("forwarded Content-Type = %q, want %q", seenContentType, "application/json")

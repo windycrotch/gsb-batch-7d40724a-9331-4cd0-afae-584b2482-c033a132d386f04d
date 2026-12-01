@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cloudblue/chaperone/internal/config"
+	chaperoneCtx "github.com/cloudblue/chaperone/internal/context"
 	"github.com/cloudblue/chaperone/internal/security"
 	"github.com/cloudblue/chaperone/internal/telemetry"
 )
@@ -34,9 +35,13 @@ const defaultForwardTimeout = 30 * time.Second
 //
 //   - Inbound sensitive headers (Authorization, Cookie, ...) are dropped so
 //     Connect's auth posture cannot leak to the forward target.
+//   - X-Connect-* transaction context headers are ALSO dropped: a request
+//     routed to a named forward target takes the routing branch exclusively,
+//     so the platform's vendor/transaction metadata (including the original
+//     X-Connect-Target-URL) must not be carried to a different destination.
+//     The trace/correlation header (Connect-Request-ID) is preserved for
+//     distributed-tracing continuity.
 //   - A static bearer token is injected when auth.type == "bearer".
-//   - X-Connect-* context headers are forwarded verbatim (the forward
-//     target — typically the customer's own system — needs them).
 //   - The plugin's ResponseModifier is NOT invoked, and Core error
 //     normalization is NOT applied; the forward target's status code and
 //     body pass through unmodified.
@@ -44,16 +49,29 @@ const defaultForwardTimeout = 30 * time.Second
 //     internal/security) are stripped as a defense-in-depth measure
 //     against credential reflection.
 type ForwardProxy struct {
-	name   string
-	target *url.URL
-	auth   config.ForwardTargetAuthConfig
-	proxy  *httputil.ReverseProxy
+	name string
+	// headerPrefix is the configured context-header prefix (e.g. "X-Connect").
+	// All "<prefix>-<Suffix>" transaction headers are stripped on the way out.
+	headerPrefix string
+	target       *url.URL
+	auth         config.ForwardTargetAuthConfig
+	proxy        *httputil.ReverseProxy
 }
 
-// NewForwardProxy builds a forward proxy for the given target configuration.
+// NewForwardProxy builds a forward proxy for the given target configuration
+// using the default context-header prefix (config.DefaultHeaderPrefix).
 // The returned handler is safe for concurrent use and is intended to be
 // cached at startup and reused across requests.
 func NewForwardProxy(name string, cfg config.ForwardTargetConfig) (*ForwardProxy, error) {
+	return NewForwardProxyWithHeaderPrefix(name, cfg, config.DefaultHeaderPrefix)
+}
+
+// NewForwardProxyWithHeaderPrefix builds a forward proxy that strips
+// transaction context headers using the given prefix. An empty prefix falls
+// back to config.DefaultHeaderPrefix. The Core wires the server's resolved
+// HeaderPrefix here so custom-prefix deployments (ADR-005) strip exactly the
+// headers ParseContext reads.
+func NewForwardProxyWithHeaderPrefix(name string, cfg config.ForwardTargetConfig, headerPrefix string) (*ForwardProxy, error) {
 	u, err := url.Parse(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("forward_target[%q]: parse url: %w", name, err)
@@ -61,8 +79,16 @@ func NewForwardProxy(name string, cfg config.ForwardTargetConfig) (*ForwardProxy
 	if u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("forward_target[%q]: invalid url %q", name, cfg.URL)
 	}
+	if headerPrefix == "" {
+		headerPrefix = config.DefaultHeaderPrefix
+	}
 
-	fp := &ForwardProxy{name: name, target: u, auth: cfg.Auth}
+	fp := &ForwardProxy{
+		name:         name,
+		headerPrefix: headerPrefix,
+		target:       u,
+		auth:         cfg.Auth,
+	}
 	fp.proxy = &httputil.ReverseProxy{
 		Rewrite:        fp.rewrite,
 		ModifyResponse: fp.modifyResponse,
@@ -124,13 +150,24 @@ func (fp *ForwardProxy) rewrite(pr *httputil.ProxyRequest) {
 		req.Header.Del(h)
 	}
 
+	// Strip the transaction context headers ("<prefix>-Target-URL",
+	// "-Vendor-ID", ...). A named-target route is a terminal, mutually
+	// exclusive branch: the platform's routing/transaction metadata
+	// (notably the original vendor Target-URL) must not be carried to the
+	// configured forward destination. This uses the same suffix table as
+	// the vendor path (internal/context.HeaderSuffixes) so the two branches
+	// cannot drift. The trace header (Connect-Request-ID, a different
+	// naming convention) is intentionally preserved for correlation.
+	for _, suffix := range chaperoneCtx.HeaderSuffixes() {
+		req.Header.Del(fp.headerPrefix + suffix)
+	}
+
 	if fp.auth.Type == config.ForwardAuthBearer {
 		req.Header.Set("Authorization", "Bearer "+fp.auth.Token)
 	}
 
-	// X-Connect-* headers are intentionally preserved — the forward target
-	// (typically the customer's own system) needs the routing/context.
-	// Connect-Request-ID is likewise preserved by default; no action needed.
+	// Connect-Request-ID and any other non-context headers are preserved;
+	// no action needed for the trace header.
 }
 
 // modifyResponse strips the static set of sensitive headers from the forward

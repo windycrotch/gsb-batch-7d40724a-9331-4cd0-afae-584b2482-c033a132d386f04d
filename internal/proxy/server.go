@@ -137,6 +137,12 @@ type Server struct {
 	// panic on double-close of the ready channel.
 	started atomic.Bool
 
+	// shuttingDown is latched true as soon as Shutdown begins. The /proxy
+	// handler checks it to reject NEW requests with 503 while the HTTP
+	// server drains in-flight requests. The flag is never reset: a Server
+	// is terminal once shutdown starts.
+	shuttingDown atomic.Bool
+
 	// ready is closed when the server is listening and ready to accept connections.
 	ready chan struct{}
 }
@@ -172,7 +178,7 @@ func NewServer(cfg Config) (*Server, error) {
 	t.ResponseHeaderTimeout = cfg.ReadTimeout
 	t.IdleConnTimeout = cfg.IdleTimeout
 
-	forwardProxies, err := buildForwardProxies(cfg.ForwardTargets)
+	forwardProxies, err := buildForwardProxies(cfg.ForwardTargets, cfg.HeaderPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -210,10 +216,13 @@ func NewServer(cfg Config) (*Server, error) {
 // target, keyed by the target's name. The returned map is always non-nil so
 // callers can perform direct lookups without a nil guard. Any failure to
 // build a target is surfaced as an error mentioning the offending name.
-func buildForwardProxies(targets map[string]config.ForwardTargetConfig) (map[string]*ForwardProxy, error) {
+//
+// headerPrefix is the server's resolved context-header prefix; each forward
+// proxy uses it to strip the same transaction headers the vendor path strips.
+func buildForwardProxies(targets map[string]config.ForwardTargetConfig, headerPrefix string) (map[string]*ForwardProxy, error) {
 	fps := make(map[string]*ForwardProxy, len(targets))
 	for name, t := range targets {
-		fp, err := NewForwardProxy(name, t)
+		fp, err := NewForwardProxyWithHeaderPrefix(name, t, headerPrefix)
 		if err != nil {
 			return nil, fmt.Errorf("build forward proxy %q: %w", name, err)
 		}
@@ -427,13 +436,31 @@ func (s *Server) Addr() string {
 	return s.config.Addr
 }
 
+// ShuttingDown reports whether Shutdown has been initiated. Once true it
+// stays true for the Server's lifetime; the /proxy handler rejects new
+// requests with 503 while the HTTP server drains in-flight work.
+func (s *Server) ShuttingDown() bool {
+	return s.shuttingDown.Load()
+}
+
 // Shutdown gracefully shuts down the server, allowing in-flight requests
 // to complete within the given context's deadline.
 //
-// It waits for the server to become ready before draining, so it is safe
-// to call concurrently with Start(). If the context expires first,
-// Shutdown returns without draining.
+// It latches the shutting-down gate FIRST so that new /proxy requests are
+// rejected with 503 even while the listener/drain machinery is still
+// winding down. It waits for the server to become ready before draining, so
+// it is safe to call concurrently with Start(). If the context expires
+// first, Shutdown returns without draining.
+//
+// When http.Server.Shutdown exceeds the context deadline, the server is
+// force-closed via http.Server.Close so the drain budget is a hard bound:
+// in-flight connections are torn down rather than pinned indefinitely.
 func (s *Server) Shutdown(ctx context.Context) {
+	// Latch the rejection gate before anything else so a request arriving on
+	// an already-established connection during the drain window gets an
+	// explicit 503 instead of racing the listener close.
+	s.shuttingDown.Store(true)
+
 	select {
 	case <-s.ready:
 		// Server is listening, proceed with shutdown.
@@ -447,8 +474,15 @@ func (s *Server) Shutdown(ctx context.Context) {
 	slog.Info("shutdown initiated, draining connections...")
 
 	if err := s.httpSrv.Shutdown(ctx); err != nil {
-		slog.Error("shutdown error, forcing close", "error", err)
-		_ = s.httpSrv.Close()
+		slog.Error("shutdown drain exceeded timeout, forcing close",
+			"error", err,
+		)
+		// Force-close all active connections. This is the hard stop after the
+		// drain budget: handlers blocked on upstream I/O or slow writes are
+		// torn down, and their request contexts are cancelled.
+		if closeErr := s.httpSrv.Close(); closeErr != nil {
+			slog.Error("forced server close returned error", "error", closeErr)
+		}
 	}
 
 	slog.Info("shutdown complete")
@@ -612,6 +646,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// Trace ID is already in context, set by TraceIDMiddleware.
 	traceID := observability.TraceIDFromContext(r.Context())
 
+	// Shutdown gate: once draining has started, reject NEW proxy requests
+	// with an explicit 503 instead of letting them enter the routing /
+	// credential / upstream chain. Requests already inside handleProxy are
+	// untouched and are drained by http.Server.Shutdown. This check runs
+	// before context parsing so rejected requests never touch the plugin or
+	// an upstream.
+	if s.shuttingDown.Load() {
+		s.respondShuttingDown(w, traceID)
+		return
+	}
+
 	txCtx, err := chaperoneCtx.ParseContext(r, s.config.HeaderPrefix, s.config.TraceHeader)
 	if err != nil {
 		s.respondBadRequest(w, traceID, "failed to parse context", err)
@@ -646,14 +691,30 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// a sentinel label like "vendor".
 	telemetry.RouteDecisionsTotal.WithLabelValues("credentials", "").Inc()
 
-	r, err = s.injectCredentials(r, txCtx, targetAddr)
+	// Keep the original request for its context: injectCredentials returns a
+	// nil request on plugin error, but the inbound request context is what
+	// tells us whether the client has disconnected.
+	originalReq := r
+	credReq, err := s.injectCredentials(r, txCtx, targetAddr)
 	if err != nil {
-		s.handlePluginError(w, traceID, txCtx, targetAddr, err)
+		s.handlePluginError(w, originalReq.Context(), traceID, txCtx, targetAddr, err)
 		return
 	}
+	r = credReq
 
 	//nolint:contextcheck // ModifyResponse uses resp.Request.Context() internally
 	s.forwardRequest(w, r, targetURL, traceID, txCtx, targetAddr)
+}
+
+// respondShuttingDown writes the uniform 503 response for requests that
+// arrive after shutdown has begun. It is deliberately JSON (matching the
+// router error envelope) and carries no internal detail. The request logger
+// still emits exactly one "request completed" line with status 503.
+func (s *Server) respondShuttingDown(w http.ResponseWriter, traceID string) {
+	slog.Warn("proxy request rejected: server shutting down",
+		"trace_id", traceID,
+	)
+	respondError(w, http.StatusServiceUnavailable, "server is shutting down")
 }
 
 // parseAndValidateTarget parses the request target URL from the transaction
@@ -715,7 +776,7 @@ func (s *Server) routeAndMaybeForward(w http.ResponseWriter, r *http.Request, tr
 
 	action, err := s.router.RouteRequest(r.Context(), *txCtx, r)
 	if err != nil {
-		s.handlePluginError(w, traceID, txCtx, targetAddr, err)
+		s.handlePluginError(w, r.Context(), traceID, txCtx, targetAddr, err)
 		return true
 	}
 	if action == nil || action.ForwardTo == "" {
@@ -724,11 +785,22 @@ func (s *Server) routeAndMaybeForward(w http.ResponseWriter, r *http.Request, tr
 
 	fp, ok := s.forwardProxies[action.ForwardTo]
 	if !ok {
-		slog.Error("forward_target not found",
+		// The router named a target that is not present in the resolved
+		// forward_targets configuration. This is a deployment/configuration
+		// fault, not a per-request routing ambiguity: fail the request with a
+		// diagnosable 5xx and STOP the chain here. In particular we must NOT
+		// fall through to credential injection or the vendor call (which
+		// would produce a second, unrelated outcome for the same request).
+		slog.Error("forward_target not configured",
 			"trace_id", traceID,
 			"target", action.ForwardTo,
+			"configured_targets", forwardTargetNames(s.forwardProxies),
+			"vendor_id", txCtx.VendorID,
+			"marketplace_id", txCtx.MarketplaceID,
 		)
-		respondError(w, http.StatusInternalServerError, "internal configuration error")
+		telemetry.RouteDecisionsTotal.WithLabelValues("forward_unknown", action.ForwardTo).Inc()
+		respondError(w, http.StatusInternalServerError,
+			fmt.Sprintf("forward target %q is not configured", action.ForwardTo))
 		return true
 	}
 
@@ -742,6 +814,17 @@ func (s *Server) routeAndMaybeForward(w http.ResponseWriter, r *http.Request, tr
 	telemetry.RouteDecisionsTotal.WithLabelValues("forward", action.ForwardTo).Inc()
 	fp.ServeHTTP(w, r)
 	return true
+}
+
+// forwardTargetNames returns the sorted names of the registered forward
+// proxies, for diagnostic log lines. Sorting keeps output deterministic.
+func forwardTargetNames(fps map[string]*ForwardProxy) []string {
+	names := make([]string, 0, len(fps))
+	for name := range fps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // respondBadRequest logs and responds with a 400 Bad Request.
@@ -928,8 +1011,37 @@ func (s *Server) forwardRequest(w http.ResponseWriter, r *http.Request, target *
 // used when the client disconnects before receiving a response.
 const StatusClientClosedRequest = 499
 
-// handlePluginError handles errors from the plugin.
-func (s *Server) handlePluginError(w http.ResponseWriter, traceID string, txCtx *sdk.TransactionContext, targetAddr string, err error) {
+// handlePluginError maps an error from the routing or credential plugin to
+// the single response the caller writes for this request. It is the ONLY
+// terminal response for plugin failures — callers return immediately after
+// it, so no upstream call is ever attempted following a plugin error.
+//
+// Status classification must keep two operator-visible outcomes distinct:
+//
+//   - 504 Gateway Timeout: the Core's PluginTimeout elapsed while the plugin
+//     was working and the client is still waiting.
+//   - 499 Client Closed Request: the inbound client went away (its request
+//     context was cancelled, or the plugin surfaced context.Canceled).
+//
+// Client departure takes precedence when both signals are present (e.g. the
+// plugin deadline races the disconnect): once the client is gone, reporting a
+// gateway timeout would mislabel the outcome in logs and metrics.
+func (s *Server) handlePluginError(w http.ResponseWriter, reqCtx context.Context, traceID string, txCtx *sdk.TransactionContext, targetAddr string, err error) {
+	// Signal 1: the inbound request context is done. In a real server this is
+	// cancelled when the client connection closes. A DeadlineExceeded on the
+	// REQUEST context is not expected (the server applies its own deadlines
+	// elsewhere), but treat it as a timeout below rather than a disconnect.
+	if reqCtx != nil {
+		if ctxErr := reqCtx.Err(); ctxErr != nil && !errors.Is(ctxErr, context.DeadlineExceeded) {
+			s.logClientGone(traceID, txCtx, targetAddr, err)
+			writeClientClosedRequest(w)
+			return
+		}
+	}
+
+	// Signal 2: the plugin's own bounded context (or a wrapped error) reports
+	// the timeout. The plugin ctx is derived from reqCtx with
+	// PluginTimeout, so a deadline here is unambiguously the Core timeout.
 	if errors.Is(err, context.DeadlineExceeded) {
 		slog.Error("plugin timeout",
 			"trace_id", traceID,
@@ -937,23 +1049,19 @@ func (s *Server) handlePluginError(w http.ResponseWriter, traceID string, txCtx 
 			"marketplace_id", txCtx.MarketplaceID,
 			"product_id", txCtx.ProductID,
 			"target_addr", targetAddr,
+			"plugin_timeout", s.config.PluginTimeout.String(),
 			"error", err,
 		)
 		http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 		return
 	}
 
+	// Signal 3: the plugin surfaced cancellation (e.g. it returns ctx.Err()
+	// after the client disconnected, or returns context.Canceled directly in
+	// tests/contracts). No body is written: the client is already gone.
 	if errors.Is(err, context.Canceled) {
-		slog.Info("client disconnected",
-			"trace_id", traceID,
-			"vendor_id", txCtx.VendorID,
-			"marketplace_id", txCtx.MarketplaceID,
-			"product_id", txCtx.ProductID,
-			"target_addr", targetAddr,
-		)
-		// Write 499 so RequestLoggerMiddleware logs the correct status instead of
-		// the default 200. Do NOT write a body — the client is already gone.
-		w.WriteHeader(StatusClientClosedRequest)
+		s.logClientGone(traceID, txCtx, targetAddr, err)
+		writeClientClosedRequest(w)
 		return
 	}
 
@@ -966,6 +1074,32 @@ func (s *Server) handlePluginError(w http.ResponseWriter, traceID string, txCtx 
 		"error", err,
 	)
 	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+}
+
+// logClientGone emits the single INFO line for a client-disconnect outcome.
+// It is kept in one place so the 499 branch never logs twice (once here and
+// once by the request logger's deferred completion line, which is the
+// intended single per-request summary).
+func (s *Server) logClientGone(traceID string, txCtx *sdk.TransactionContext, targetAddr string, err error) {
+	attrs := []any{
+		"trace_id", traceID,
+		"vendor_id", txCtx.VendorID,
+		"marketplace_id", txCtx.MarketplaceID,
+		"product_id", txCtx.ProductID,
+		"target_addr", targetAddr,
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err)
+	}
+	slog.Info("client disconnected before response", attrs...)
+}
+
+// writeClientClosedRequest writes the 499 status with no body. The status is
+// captured by the logging/timing response writers so the request-completed
+// log records 499 instead of the implicit 200. The write itself may fail on a
+// closed connection; that is expected and the error is intentionally ignored.
+func writeClientClosedRequest(w http.ResponseWriter) {
+	w.WriteHeader(StatusClientClosedRequest)
 }
 
 // createReverseProxy creates a configured reverse proxy for the target URL.

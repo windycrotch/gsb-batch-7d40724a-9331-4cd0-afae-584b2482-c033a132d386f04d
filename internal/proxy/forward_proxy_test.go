@@ -29,7 +29,13 @@ func newTestTarget(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	return httptest.NewServer(handler)
 }
 
-func TestForwardProxy_PassesXConnectHeaders(t *testing.T) {
+// TestForwardProxy_StripsXConnectContextHeaders pins the routing/credential
+// mutual-exclusion contract on the forward branch: a request dispatched to a
+// named forward target must NOT carry the platform's transaction context
+// headers (X-Connect-*) to that destination. The trace correlation header is
+// not a context header and remains preserved (see
+// TestForwardProxy_PreservesTraceHeader).
+func TestForwardProxy_StripsXConnectContextHeaders(t *testing.T) {
 	var seen http.Header
 	target := newTestTarget(t, func(_ http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Clone()
@@ -49,11 +55,75 @@ func TestForwardProxy_PassesXConnectHeaders(t *testing.T) {
 	req.Header.Set("X-Connect-Vendor-ID", "vendor-a")
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
-	if got := seen.Get("X-Connect-Target-URL"); got != "https://api.vendor.com/v1/foo" {
-		t.Errorf("X-Connect-Target-URL forwarded = %q", got)
+	for _, hdr := range []string{"X-Connect-Target-URL", "X-Connect-Vendor-ID"} {
+		if got := seen.Get(hdr); got != "" {
+			t.Errorf("context header %s forwarded to named target = %q; want it stripped", hdr, got)
+		}
 	}
-	if got := seen.Get("X-Connect-Vendor-ID"); got != "vendor-a" {
-		t.Errorf("X-Connect-Vendor-ID forwarded = %q", got)
+}
+
+// TestForwardProxy_PreservesTraceHeader verifies the correlation header
+// (Connect-Request-ID, which uses a different naming convention than the
+// X-Connect-* transaction headers) still reaches the forward target so
+// distributed traces stay connected across the route switch.
+func TestForwardProxy_PreservesTraceHeader(t *testing.T) {
+	var seenTraceID string
+	target := newTestTarget(t, func(_ http.ResponseWriter, r *http.Request) {
+		seenTraceID = r.Header.Get("Connect-Request-ID")
+	})
+	defer target.Close()
+
+	h, err := NewForwardProxy("company-b", config.ForwardTargetConfig{
+		URL:  target.URL,
+		Auth: config.ForwardTargetAuthConfig{Type: config.ForwardAuthNone},
+	})
+	if err != nil {
+		t.Fatalf("NewForwardProxy: %v", err)
+	}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/proxy", nil)
+	req.Header.Set("Connect-Request-ID", "trace-forward-77")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got := seenTraceID; got != "trace-forward-77" {
+		t.Errorf("Connect-Request-ID forwarded = %q, want %q", got, "trace-forward-77")
+	}
+}
+
+// TestForwardProxy_StripsContextHeaders_WithCustomPrefix verifies the prefix
+// wired from the server config (ADR-005) drives context-header stripping on
+// the forward path too.
+func TestForwardProxy_StripsContextHeaders_WithCustomPrefix(t *testing.T) {
+	var seen http.Header
+	target := newTestTarget(t, func(_ http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+	})
+	defer target.Close()
+
+	h, err := NewForwardProxyWithHeaderPrefix("company-b", config.ForwardTargetConfig{
+		URL:  target.URL,
+		Auth: config.ForwardTargetAuthConfig{Type: config.ForwardAuthNone},
+	}, "X-MyPlatform")
+	if err != nil {
+		t.Fatalf("NewForwardProxyWithHeaderPrefix: %v", err)
+	}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/proxy", nil)
+	req.Header.Set("X-MyPlatform-Target-URL", "https://api.vendor.com/v1/foo")
+	req.Header.Set("X-MyPlatform-Vendor-ID", "vendor-a")
+	// The default-prefixed headers are not part of this deployment's context
+	// contract; they pass through untouched (the prefix is configurable).
+	req.Header.Set("X-Connect-Vendor-ID", "legacy-prefix")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got := seen.Get("X-MyPlatform-Target-URL"); got != "" {
+		t.Errorf("custom-prefix context header leaked: %q", got)
+	}
+	if got := seen.Get("X-MyPlatform-Vendor-ID"); got != "" {
+		t.Errorf("custom-prefix context header leaked: %q", got)
+	}
+	if got := seen.Get("X-Connect-Vendor-ID"); got != "legacy-prefix" {
+		t.Errorf("non-configured prefix header = %q, want it preserved", got)
 	}
 }
 
@@ -138,7 +208,7 @@ func TestForwardProxy_StripsInboundSensitiveHeaders(t *testing.T) {
 	req.Header.Set("Proxy-Authorization", "Basic connect-creds")
 	req.Header.Set("X-Api-Key", "connect-key")
 	req.Header.Set("X-Auth-Token", "connect-token")
-	req.Header.Set("X-Connect-Vendor-ID", "vendor-1") // non-sensitive: must survive
+	req.Header.Set("X-Connect-Vendor-ID", "vendor-1") // transaction context: must be stripped too
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
 	for _, hdr := range []string{"Cookie", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token"} {
@@ -146,8 +216,8 @@ func TestForwardProxy_StripsInboundSensitiveHeaders(t *testing.T) {
 			t.Errorf("inbound %s leaked to forward target: %q", hdr, got)
 		}
 	}
-	if got := seen.Get("X-Connect-Vendor-ID"); got != "vendor-1" {
-		t.Errorf("X-Connect-Vendor-ID = %q, want it preserved", got)
+	if got := seen.Get("X-Connect-Vendor-ID"); got != "" {
+		t.Errorf("X-Connect-Vendor-ID = %q, want context header stripped on forward branch", got)
 	}
 }
 
@@ -219,10 +289,12 @@ func TestForwardProxy_HonorsTimeout(t *testing.T) {
 	}
 }
 
-// TestForwardProxy_PreservesAllXConnectHeaders confirms multiple X-Connect-*
-// headers are forwarded verbatim — they are part of the customer's context
-// (the forward target's system needs them) and must not be stripped.
-func TestForwardProxy_PreservesAllXConnectHeaders(t *testing.T) {
+// TestForwardProxy_StripsAllXConnectHeaders confirms every X-Connect-*
+// transaction context header is removed before the request reaches the named
+// forward target. The forward branch is a terminal route decision and must
+// not leak the platform's routing/context metadata (including the original
+// vendor target URL and encoded Context-Data) to the configured destination.
+func TestForwardProxy_StripsAllXConnectHeaders(t *testing.T) {
 	var seen http.Header
 	target := newTestTarget(t, func(_ http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Clone()
@@ -238,6 +310,7 @@ func TestForwardProxy_PreservesAllXConnectHeaders(t *testing.T) {
 	headers := map[string]string{
 		"X-Connect-Target-URL":      "https://api.vendor.com/v1/foo",
 		"X-Connect-Vendor-ID":       "vendor-a",
+		"X-Connect-Environment-ID":  "env-1",
 		"X-Connect-Marketplace-ID":  "marketplace-1",
 		"X-Connect-Product-ID":      "PRD-001",
 		"X-Connect-Subscription-ID": "AS-1234",
@@ -248,9 +321,9 @@ func TestForwardProxy_PreservesAllXConnectHeaders(t *testing.T) {
 	}
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
-	for k, want := range headers {
-		if got := seen.Get(k); got != want {
-			t.Errorf("header %s = %q, want %q", k, got, want)
+	for k := range headers {
+		if got := seen.Get(k); got != "" {
+			t.Errorf("context header %s = %q, want it stripped", k, got)
 		}
 	}
 }
