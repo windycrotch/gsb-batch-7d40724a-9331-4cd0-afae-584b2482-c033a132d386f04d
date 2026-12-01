@@ -1,0 +1,54 @@
+# Navigator context markers
+.agent/.context-markers/
+
+# Keep the directory structure
+!.agent/.context-markers/.gitkeep
+
+# Navigator temporary files
+.agent/.nav-temp/
+
+# Go
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+coverage.html
+profiles/
+
+# Environment
+.env
+.env.local
+.env.*.local
+.env.staging
+.env.production
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Deploy state (rollback tracking)
+.deploy-state/
+
+# Docker
+docker-compose.override.yml
+
+# Secrets
+*.pem
+*.key
+*.crt
+!docker/certs/.gitkeep
+
+# Vendor (use go modules)
+vendor/
