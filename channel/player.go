@@ -988,6 +988,9 @@ func (d *Player) GetAccountName() string {
 	return d.accountName
 }
 
+// GetWorldID returns the world the character currently belongs to.
+func (d *Player) GetWorldID() byte { return d.worldID }
+
 func (d *Player) GetGender() byte { return d.gender }
 func (d *Player) GetSkin() byte   { return d.skin }
 func (d *Player) GetFace() int32  { return d.face }

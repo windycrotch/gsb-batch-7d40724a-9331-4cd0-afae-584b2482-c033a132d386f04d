@@ -98,6 +98,7 @@ func (cs *channelServer) shutdown() {
 
 	log.Println("Stopping saver")
 	channel.StopSaver()
+	cs.gameState.StopBackgroundWork()
 
 	cs.cancel()
 	if cs.listener != nil {

@@ -87,6 +87,7 @@ func (cs *cashShopServer) run() {
 
 func (cs *cashShopServer) shutdown() {
 	cs.gameState.CheckpointAll(cs.ctx)
+	cs.gameState.StopBackgroundWork()
 
 	cs.cancel()
 	if cs.listener != nil {

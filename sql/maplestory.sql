@@ -149,6 +149,28 @@ CREATE TABLE `pending_migrations` (
   KEY `idx_pending_migration_account` (`accountID`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+DROP TABLE IF EXISTS `session_terminations`;
+CREATE TABLE `session_terminations` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `accountID` int(10) unsigned NOT NULL,
+  `characterID` int NOT NULL,
+  `worldID` tinyint unsigned NOT NULL DEFAULT '0',
+  `originChannelID` int NOT NULL DEFAULT '-1',
+  `reason` tinyint NOT NULL,
+  `notifiedAt` bigint NOT NULL DEFAULT '0',
+  `channelClearedAt` bigint NOT NULL DEFAULT '0',
+  `loggedOutAt` bigint NOT NULL DEFAULT '0',
+  `attempts` int NOT NULL DEFAULT '0',
+  `lastAttemptAt` bigint NOT NULL DEFAULT '0',
+  `lastError` varchar(255) NOT NULL DEFAULT '',
+  `createdAt` bigint NOT NULL,
+  `updatedAt` bigint NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_session_termination_character` (`characterID`),
+  KEY `idx_session_termination_account` (`accountID`),
+  KEY `idx_session_termination_pending` (`updatedAt`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 
 DROP TABLE IF EXISTS `guilds`;
 CREATE TABLE `guilds` (

@@ -15,15 +15,16 @@ import (
 
 // Server state
 type Server struct {
-	id        byte
-	worldName string
-	dispatch  chan func()
-	world     mnet.Server
-	ip        []byte
-	port      int16
-	migrating map[mnet.Client]bool
-	players   channel.Players
-	channels  [20]internal.Channel
+	id          byte
+	worldName   string
+	dispatch    chan func()
+	world       mnet.Server
+	ip          []byte
+	port        int16
+	migrating   map[mnet.Client]bool
+	players     channel.Players
+	channels    [20]internal.Channel
+	stopSweeper func()
 }
 
 // Initialise the server
@@ -43,6 +44,21 @@ func (server *Server) Initialise(work chan func(), dbConfig common.DBConfig) {
 
 	common.StartMetrics()
 	log.Println("Started serving metrics on :" + common.MetricsPort)
+
+	// Recover teardown rows a crashed/partitioned cash-shop process could not
+	// finish, and keep retrying rows whose writes are failing.
+	server.stopSweeper = common.StartSessionTerminationSweeper(common.DefaultSessionTerminationExecutor, server.offlineBroadcast, 30*time.Second)
+}
+
+// offlineBroadcast applies the world roster effect for recovered teardowns. A
+// missing world link is non-fatal: the database state still converges and the
+// world rebuilds its roster on reconnect.
+func (server *Server) offlineBroadcast(characterID int32, name string, guildID int32) error {
+	if server.world == nil {
+		return nil
+	}
+	server.world.Send(internal.PacketChannelPlayerDisconnect(characterID, name, guildID))
+	return nil
 }
 
 // RegisterWithWorld server
@@ -89,21 +105,49 @@ func (server *Server) ClientDisconnected(conn mnet.Client) {
 	}
 
 	if expectedMigration {
-		conn.SetCashShopStorage(nil)
-		return
+		// Honour the migration only while a destination handover still exists.
+		// If it has already expired/vanished, fall through to a full teardown.
+		active, activeErr := common.HasActivePendingMigration(plr.ID)
+		if activeErr != nil {
+			log.Printf("cashshop migration disconnect: migration lookup failed for character %d: %v; tearing down", plr.ID, activeErr)
+		} else if active {
+			conn.SetCashShopStorage(nil)
+			return
+		}
 	}
 
-	common.DeletePendingMigrationsForAccount(conn.GetAccountID())
-	if _, dbErr := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", conn.GetAccountID()); dbErr != nil {
-		log.Println("Unable to complete logout for ", conn.GetAccountID())
-	}
-	if _, dbErr := common.DB.Exec("UPDATE characters SET channelID=-1, inCashShop=0, migrationID=-1 WHERE ID=?", plr.ID); dbErr != nil {
-		log.Println("Unable to clear cash shop state for ", plr.ID)
-	}
-
-	server.world.Send(internal.PacketChannelPlayerDisconnect(plr.ID, plr.Name, 0))
+	// Unexpected cash-shop disconnect: converge the three membership stores via
+	// the same durable, exactly-once pipeline used by channel disconnects.
+	characterID := plr.ID
+	characterName := plr.Name
+	worldID := plr.GetWorldID()
+	go func() {
+		broadcaster := func(cid int32, charName string, guildID int32) error {
+			if server.world != nil {
+				server.world.Send(internal.PacketChannelPlayerDisconnect(cid, charName, guildID))
+			}
+			return nil
+		}
+		_, _, termErr := common.BeginSessionTermination(
+			common.DefaultSessionTerminationExecutor,
+			accountID, characterID, worldID, int(server.id),
+			common.TerminationReasonNetworkDrop, characterName, 0, broadcaster,
+		)
+		if termErr != nil {
+			log.Printf("cashshop session termination did not converge for character %d: %v (residual row retained)", characterID, termErr)
+		}
+	}()
 
 	conn.SetCashShopStorage(nil)
+}
+
+// StopBackgroundWork ends long-lived background helpers such as the session
+// termination recovery sweeper. It is safe to call more than once.
+func (server *Server) StopBackgroundWork() {
+	if server.stopSweeper != nil {
+		server.stopSweeper()
+		server.stopSweeper = nil
+	}
 }
 
 // CheckpointAll now uses the saver to flush debounced/coalesced deltas for every player.

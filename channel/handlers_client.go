@@ -489,16 +489,10 @@ func (server *Server) startChannelMigrationAsync(conn mnet.Client, player *Playe
 
 		server.post(func() {
 			if !server.migrating[conn] {
-				go func() {
-					common.DeletePendingMigrationForCharacter(playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET migrationID=? WHERE ID=?", -1, playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET channelID=? WHERE ID=?", -1, playerID)
-					common.DeletePendingMigrationsForAccount(accountID)
-					_, _ = common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", accountID)
-					if server != nil && server.world != nil {
-						server.world.Send(internal.PacketChannelPlayerDisconnect(playerID, playerName, guildID))
-					}
-				}()
+				// The disconnect raced ahead of the migration handover. There is no
+				// live migration to honour, so this becomes an unexpected disconnect
+				// and runs through the durable, exactly-once teardown pipeline.
+				server.abortPreparedMigration(playerID, accountID, playerName, worldID, guildID)
 				return
 			}
 
@@ -545,22 +539,43 @@ func (server *Server) startCashShopMigrationAsync(conn mnet.Client, player *Play
 
 		server.post(func() {
 			if !server.migrating[conn] {
-				go func() {
-					common.DeletePendingMigrationForCharacter(playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET migrationID=?, inCashShop=0 WHERE ID=?", -1, playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET channelID=? WHERE ID=?", -1, playerID)
-					common.DeletePendingMigrationsForAccount(accountID)
-					_, _ = common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", accountID)
-					if server != nil && server.world != nil {
-						server.world.Send(internal.PacketChannelPlayerDisconnect(playerID, playerName, guildID))
-					}
-				}()
+				// Disconnect won the race: abandon the cash-shop migration and run
+				// the durable offline teardown instead.
+				server.abortPreparedMigration(playerID, accountID, playerName, worldID, guildID)
 				return
 			}
 
 			log.Printf("[CHANNEL %d] created cashshop migration account=%d char=%d nonce=%s ip=%s", server.id, pending.AccountID, pending.CharacterID, pending.Nonce, pending.ClientIP)
 			conn.Send(packetChangeChannel(server.cashShop.IP, server.cashShop.Port))
 		})
+	}()
+}
+
+// abortPreparedMigration cleans up a migration that was written to the database
+// but can no longer complete (the client disconnected before being redirected),
+// then runs the durable offline teardown. It is the single funnel replacing the
+// previous hand-rolled, non-idempotent rollback goroutines.
+func (server *Server) abortPreparedMigration(playerID, accountID int32, playerName string, worldID byte, guildID int32) {
+	go func() {
+		common.DeletePendingMigrationForCharacter(playerID)
+		if _, err := common.DB.Exec("UPDATE characters SET migrationID=?, inCashShop=0 WHERE ID=?", -1, playerID); err != nil {
+			log.Println("abortPreparedMigration: failed to clear migrationID:", err)
+		}
+
+		broadcaster := func(characterID int32, name string, gID int32) error {
+			if server != nil && server.world != nil {
+				server.world.Send(internal.PacketChannelPlayerDisconnect(characterID, name, gID))
+			}
+			return nil
+		}
+		_, _, err := common.BeginSessionTermination(
+			common.DefaultSessionTerminationExecutor,
+			accountID, playerID, worldID, int(server.id),
+			common.TerminationReasonNetworkDrop, playerName, guildID, broadcaster,
+		)
+		if err != nil {
+			log.Printf("abortPreparedMigration teardown did not converge for character %d: %v (residual row retained)", playerID, err)
+		}
 	}()
 }
 

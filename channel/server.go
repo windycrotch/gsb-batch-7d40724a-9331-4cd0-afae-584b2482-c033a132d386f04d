@@ -64,6 +64,8 @@ type Server struct {
 	merchantShops      map[int64]*merchantRoom
 	merchantByChar     map[int32]*merchantRoom
 	transports         *transportScheduler
+	stopSweeper        func()
+	stopOrphan         func()
 }
 
 const debugDispatchOwnershipAssertions = false
@@ -150,24 +152,42 @@ func prepareLogoutSnapshot(plr *Player) Player {
 	return snapshot
 }
 
-func (server *Server) finalizeDisconnectAsync(plrSnapshot Player, accountID int32, guildID int32, expectedMigration bool) {
+// terminateSession runs the recoverable teardown for an unexpected disconnect
+// (network drop or normal logout). All cross-store effects flow through the
+// durable session_terminations ledger in common, so a database failure leaves a
+// recognisable residue instead of being silently dropped, and re-triggering the
+// disconnect can only apply each effect once.
+func (server *Server) terminateSession(plrSnapshot Player, accountID int32, guildID int32, reason common.TerminationReason) {
 	go func() {
+		// The checkpoint save is one-time gameplay persistence and is kept out of
+		// the idempotent termination ledger (which only owns session membership
+		// state). A failure here is logged but does not block convergence.
 		plrSnapshot.Logout()
 
-		if expectedMigration {
-			return
+		broadcaster := func(characterID int32, name string, guild int32) error {
+			if server == nil || server.world == nil {
+				// No world link right now: treat the notification as satisfied. The
+				// world rebuilds its roster from channelID once it reconnects, and
+				// the remaining steps still clear that column durably.
+				return nil
+			}
+			server.world.Send(internal.PacketChannelPlayerDisconnect(characterID, name, guild))
+			return nil
 		}
 
-		if server != nil && server.world != nil {
-			server.world.Send(internal.PacketChannelPlayerDisconnect(plrSnapshot.ID, plrSnapshot.Name, guildID))
-		}
-
-		if _, dbErr := common.DB.Exec("UPDATE characters SET channelID=? WHERE ID=?", -1, plrSnapshot.ID); dbErr != nil {
-			log.Println(dbErr)
-		}
-		common.DeletePendingMigrationsForAccount(accountID)
-		if _, dbErr := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", accountID); dbErr != nil {
-			log.Println("Unable to complete logout for ", accountID)
+		_, _, err := common.BeginSessionTermination(
+			common.DefaultSessionTerminationExecutor,
+			accountID,
+			plrSnapshot.ID,
+			plrSnapshot.worldID,
+			int(server.id),
+			reason,
+			plrSnapshot.Name,
+			guildID,
+			broadcaster,
+		)
+		if err != nil {
+			log.Printf("session termination did not converge for character %d: %v (residual row retained for recovery)", plrSnapshot.ID, err)
 		}
 	}()
 }
@@ -307,6 +327,100 @@ func (server *Server) Initialise(work chan func(), dbConfig common.DBConfig, dro
 	go server.transports.run()
 	go scheduleMerchantExpiry(server)
 	go scheduleItemExpiry(server)
+
+	// Resume teardown work left behind by a previous process (crash mid-write)
+	// and keep recovering any row whose writes keep failing. The world broadcast
+	// is best-effort: when the world link is down the row still converges in the
+	// database and the world rebuilds its roster on reconnect.
+	server.stopSweeper = common.StartSessionTerminationSweeper(common.DefaultSessionTerminationExecutor, server.offlineBroadcast, 30*time.Second)
+	server.stopOrphan = server.startOrphanedMigrationRecovery()
+}
+
+// orphanedMigrationRecoveryInterval is longer than the migration TTL (30s) so a
+// migration still within its handover window is never mistaken for a stuck one.
+const orphanedMigrationRecoveryInterval = 90 * time.Second
+
+// startOrphanedMigrationRecovery periodically finishes migrations that were
+// initiated (migrationID set / cash-shop flag on) but whose client never reached
+// a destination and whose pending migration row has expired. The returned
+// function stops the loop.
+func (server *Server) startOrphanedMigrationRecovery() func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		run := func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("orphaned migration recovery panic: %v", r)
+				}
+			}()
+			server.recoverOrphanedMigrations(ctx)
+		}
+
+		run() // clean up state left by a previous process immediately
+		ticker := time.NewTicker(orphanedMigrationRecoveryInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
+	return cancel
+}
+
+// offlineBroadcast is the world-server notification hook for recovered
+// teardowns. A missing world link is reported as success so database convergence
+// is not blocked; roster truth is rebuilt from channelID on reconnect.
+func (server *Server) offlineBroadcast(characterID int32, name string, guildID int32) error {
+	if server == nil || server.world == nil {
+		return nil
+	}
+	server.world.Send(internal.PacketChannelPlayerDisconnect(characterID, name, guildID))
+	return nil
+}
+
+// recoverOrphanedMigrations finishes migrations whose client never reached a
+// destination: a migration flag is still set but no live pending migration
+// exists. These are reclassified as unexpected disconnects.
+func (server *Server) recoverOrphanedMigrations(ctx context.Context) {
+	ids, err := common.CharactersWithStuckMigrations(100)
+	if err != nil {
+		log.Printf("orphaned migration scan failed: %v", err)
+		return
+	}
+	for _, characterID := range ids {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		// Skip rows already owned by a teardown record to avoid double handling.
+		if existing, gErr := common.DefaultSessionTerminationExecutor.Get(characterID); gErr == nil && existing != nil && existing.Pending() {
+			continue
+		}
+
+		var accountID int32
+		var worldID byte
+		var name string
+		if err := common.DB.QueryRow("SELECT accountID, worldID, name FROM characters WHERE ID=?", characterID).
+			Scan(&accountID, &worldID, &name); err != nil {
+			log.Printf("orphaned migration: unable to load character %d: %v", characterID, err)
+			continue
+		}
+
+		_, _, tErr := common.BeginSessionTermination(
+			common.DefaultSessionTerminationExecutor,
+			accountID, characterID, worldID, int(server.id),
+			common.TerminationReasonNetworkDrop, name, 0, server.offlineBroadcast,
+		)
+		if tErr != nil {
+			log.Printf("orphaned migration teardown failed for character %d: %v", characterID, tErr)
+		}
+	}
 }
 
 func (server *Server) loadScripts() {
@@ -471,7 +585,38 @@ func (server *Server) ClientDisconnected(conn mnet.Client) {
 		guildID = plr.guild.id
 	}
 	if plr != nil {
-		server.finalizeDisconnectAsync(prepareLogoutSnapshot(plr), conn.GetAccountID(), guildID, expectedMigration)
+		snapshot := prepareLogoutSnapshot(plr)
+		if expectedMigration {
+			// A migration-marked connection is a genuine in-flight migration only
+			// while the destination handover still exists. In that case the
+			// character is moving, not leaving: no offline broadcast, no channel
+			// clear, no account logout. If the migration is already gone/expired the
+			// client will never arrive anywhere, so fall through to full teardown.
+			active, activeErr := common.HasActivePendingMigration(plr.ID)
+			if activeErr != nil {
+				log.Printf("migration disconnect: unable to verify pending migration for character %d: %v; treating as unexpected disconnect", plr.ID, activeErr)
+			} else if active {
+				return
+			}
+		}
+		// Normal logout and network drop share the same durable pipeline. The
+		// ledger makes the three membership stores converge even when individual
+		// writes fail, and deduplicates repeated triggers.
+		server.terminateSession(snapshot, conn.GetAccountID(), guildID, common.TerminationReasonNetworkDrop)
+	}
+}
+
+// StopBackgroundWork ends long-lived background helpers such as the session
+// termination recovery sweeper and orphaned-migration scan. It is safe to call
+// more than once.
+func (server *Server) StopBackgroundWork() {
+	if server.stopSweeper != nil {
+		server.stopSweeper()
+		server.stopSweeper = nil
+	}
+	if server.stopOrphan != nil {
+		server.stopOrphan()
+		server.stopOrphan = nil
 	}
 }
 

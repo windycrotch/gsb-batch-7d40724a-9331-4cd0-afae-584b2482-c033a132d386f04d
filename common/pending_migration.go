@@ -156,7 +156,76 @@ func DeletePendingMigrationForCharacter(characterID int32) {
 	}
 }
 
+// HasActivePendingMigration reports whether a character still has an
+// unconsumed, unexpired migration. A disconnect while this is true is a genuine
+// in-flight migration (the client may still reach the destination); once it is
+// false, an aborted migration must be torn down like any unexpected disconnect.
+func HasActivePendingMigration(characterID int32) (bool, error) {
+	if DB == nil || characterID <= 0 {
+		return false, nil
+	}
+	now := time.Now().UnixMilli()
+	var count int
+	if err := DB.QueryRow(
+		"SELECT COUNT(*) FROM pending_migrations WHERE characterID=? AND consumedAt=0 AND expiresAt>=?",
+		characterID, now,
+	).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// CharactersWithStuckMigrations returns character IDs whose migration was
+// initiated (migrationID is still set, or the cash-shop flag is on) but whose
+// pending migration row is missing or has expired. A healthy channel-resident
+// player has migrationID=-1 and no migration row, so they are never selected;
+// only genuinely unfinished handovers are. The caller finishes them with a full
+// (offline) teardown so the character cannot stay stranded forever.
+func CharactersWithStuckMigrations(limit int) ([]int32, error) {
+	if DB == nil {
+		return nil, errors.New("database unavailable")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	now := time.Now().UnixMilli()
+	rows, err := DB.Query(`
+		SELECT c.ID
+		FROM characters c
+		WHERE (c.migrationID <> -1 OR c.inCashShop = 1)
+		  AND NOT EXISTS (
+			SELECT 1 FROM pending_migrations pm
+			WHERE pm.characterID = c.ID AND pm.consumedAt = 0 AND pm.expiresAt >= ?
+		  )
+		LIMIT ?`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int32
+	for rows.Next() {
+		var id int32
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ReconcileAccountLoginState decides whether an account is genuinely active
+// when a login attempt finds isLogedIn=1. It returns active=true while any
+// character is still placed on a channel/cash shop, while a migration is in
+// flight, or while a durable session teardown has not converged. Only when all
+// three are clear does it clear the stale login flag.
 func ReconcileAccountLoginState(accountID int32) (bool, error) {
+	return ReconcileAccountLoginStateWithExecutor(accountID, DefaultSessionTerminationExecutor)
+}
+
+// ReconcileAccountLoginStateWithExecutor is the testable form of
+// ReconcileAccountLoginState; callers normally use the default executor.
+func ReconcileAccountLoginStateWithExecutor(accountID int32, termExec SessionTerminationExecutor) (bool, error) {
 	if DB == nil || accountID <= 0 {
 		return false, nil
 	}
@@ -172,7 +241,16 @@ func ReconcileAccountLoginState(accountID int32) (bool, error) {
 		return false, err
 	}
 
-	if activeCharacters > 0 || activeMigrations > 0 {
+	// An unfinished teardown owns the account: the previous session's effects
+	// have not all landed, so a new login must wait rather than risk two channels
+	// holding the character. The recovery sweep (or the terminating process
+	// retrying) clears the row once convergence completes.
+	pendingTermination, err := AccountHasPendingTermination(termExec, accountID)
+	if err != nil {
+		return false, err
+	}
+
+	if activeCharacters > 0 || activeMigrations > 0 || pendingTermination {
 		return true, nil
 	}
 

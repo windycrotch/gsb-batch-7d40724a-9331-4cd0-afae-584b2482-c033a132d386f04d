@@ -19,6 +19,7 @@ type Server struct {
 	withPin      bool
 	autoRegister bool
 	ac           *anticheat.AntiCheat
+	stopSweeper  func()
 }
 
 // Initialise the server
@@ -44,6 +45,21 @@ func (server *Server) Initialise(dbConfig common.DBConfig, withpin bool, autoReg
 	server.ac = anticheat.New(common.DB, nil)
 	server.ac.StartCleanup()
 	log.Println("Anti-cheat initialized")
+
+	// Safety net for teardown rows a channel/cash-shop process could not finish
+	// (crash or sustained DB outage). The login process has no world connection,
+	// so it completes only the durable database effects; any missed offline
+	// broadcast is rebuilt by the world from the cleared channelID.
+	server.stopSweeper = common.StartSessionTerminationSweeper(common.DefaultSessionTerminationExecutor, nil, 30*time.Second)
+}
+
+// StopBackgroundWork ends long-lived background helpers such as the session
+// termination recovery sweeper. It is safe to call more than once.
+func (server *Server) StopBackgroundWork() {
+	if server.stopSweeper != nil {
+		server.stopSweeper()
+		server.stopSweeper = nil
+	}
 }
 
 // CleanupDB sets all accounts isLogedIn to 0
@@ -87,22 +103,36 @@ func (server *Server) ClientDisconnected(conn mnet.Client) {
 	isMigrating := server.migrating[conn]
 	sess := server.closeSession(conn)
 	if isMigrating {
-		delete(server.migrating, conn)
-	} else if sess != nil && sess.onlineMarked {
-		common.DeletePendingMigrationsForAccount(sess.accountID)
-		_, err := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", sess.accountID)
+		// The client is being handed to a channel/cash shop. The migration row
+		// owns the session now; the login server must not log the account out or
+		// delete the handover, otherwise the destination would reject a valid
+		// migration. Any failure to arrive is resolved by the migration TTL and
+		// channel-side teardown, not by this disconnect.
+		conn.Cleanup()
+		return
+	}
 
-		if err != nil {
-			log.Println("Unable to complete logout for ", sess.accountID)
-		}
+	// A login-server session never owns a placed character, so there is no world
+	// broadcast or channel slot to release here. We still clear the account login
+	// flag through the reconciling path so an in-flight migration/teardown cannot
+	// be clobbered, and any durable teardown row remains authoritative.
+	if sess != nil && sess.onlineMarked && sess.accountID > 0 {
+		server.logoutAccountIfIdle(sess.accountID)
 	} else if conn.GetAccountID() > 0 {
-		common.DeletePendingMigrationsForAccount(conn.GetAccountID())
-		_, err := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", conn.GetAccountID())
-
-		if err != nil {
-			log.Println("Unable to complete logout for ", conn.GetAccountID())
-		}
+		server.logoutAccountIfIdle(conn.GetAccountID())
 	}
 
 	conn.Cleanup()
+}
+
+// logoutAccountIfIdle clears isLogedIn only when nothing still references the
+// account (placed character, pending migration, or an unfinished durable
+// teardown). This preserves the previous behaviour for a clean login-screen
+// disconnect while refusing to fight an in-progress channel teardown.
+func (server *Server) logoutAccountIfIdle(accountID int32) {
+	if active, err := common.ReconcileAccountLoginState(accountID); err != nil {
+		log.Println("Unable to reconcile logout for account", accountID, ":", err)
+	} else if active {
+		log.Printf("logout deferred for account %d: session work still in progress", accountID)
+	}
 }

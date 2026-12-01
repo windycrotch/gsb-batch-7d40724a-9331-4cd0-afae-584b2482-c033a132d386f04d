@@ -86,6 +86,7 @@ func (ls *loginServer) run() {
 func (ls *loginServer) shutdown() {
 	// Cancel context so loops can exit
 	ls.cancel()
+	ls.gameState.StopBackgroundWork()
 
 	// Close listeners to unblock Accept()
 	if ls.clientListener != nil {

@@ -222,6 +222,21 @@ func (server *Server) handleLoginRequest(conn mnet.Client, reader mpacket.Reader
 	} else if eula == 0 {
 		result = constant.LoginResultEULA
 	}
+
+	// Hard gate independent of the isLogedIn flag: if a previous session's
+	// durable teardown has not converged (or a migration handover is stuck), a new
+	// login must wait. This closes the window where isLogedIn was cleared before
+	// the character's channel slot was released, which could otherwise let two
+	// channels hold the same character.
+	if result == constant.LoginResultSuccess || result == constant.LoginResultEULA {
+		pending, pendingErr := common.AccountHasPendingTermination(common.DefaultSessionTerminationExecutor, accountID)
+		if pendingErr != nil {
+			log.Println("pending termination check failed for account", accountID, ":", pendingErr)
+			result = constant.LoginResultSystemError
+		} else if pending {
+			result = constant.LoginResultAlreadyOnline
+		}
+	}
 	// Banned = 2, Deleted or Blocked = 3, Invalid Password = 4, Not Registered = 5, Sys Error = 6,
 	// Already online = 7, System error = 9, Too many requests = 10, Older than 20 = 11, valid login = 12, Master cannot login on this IP = 13,
 	// wrong gateway korean text = 14, still processing request korean text = 15, verify email = 16, gateway english text = 17,
