@@ -129,5 +129,6 @@ func (c ThriftCodec) Decode(data []byte, i interface{}) error {
 		Protocol:  p,
 	}
 	d.Transport.Close()
-	return d.Read(context.Background(), i.(thrift.TStruct), data)
+	// apache/thrift v0.13.0 TDeserializer.Read has no context parameter.
+	return d.Read(i.(thrift.TStruct), data)
 }

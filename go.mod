@@ -61,3 +61,12 @@ require (
 	google.golang.org/protobuf v1.25.0
 	gotest.tools v2.2.0+incompatible
 )
+
+// The 2021-era dependency graph pulls go.etcd.io/etcd v3.3.13 (via the rpcx
+// service-discovery stores), whose clientv3 health balancer uses the pre-1.30
+// grpc Balancer API (grpc.Address / grpc.BalancerConfig). The MVS-selected
+// grpc v1.31 removed those symbols, so the connector closure does not compile
+// with a modern toolchain. Pin grpc to the contemporary release. This affects
+// only legacy discovery/registry code; the WebSocket connector chain under
+// test does not initialize gRPC discovery.
+replace google.golang.org/grpc => google.golang.org/grpc v1.26.0
