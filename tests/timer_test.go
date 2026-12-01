@@ -53,16 +53,20 @@ func (ta *mockTimerActor) Init(ctx context.Context) {
 		return nil
 	}, nil)
 
-	var t core.ITimer
-	t = ta.OnTimer(0, 200, func(i interface{}) error {
+	// atomic.Value gives a happens-before edge between the assignment below
+	// and the timer callback reading it from the actor's update goroutine.
+	var t atomic.Value
+	t.Store(ta.OnTimer(0, 200, func(i interface{}) error {
 		atomic.AddInt32(&tick5, 1)
 
 		if atomic.LoadInt32(&tick5) == 5 {
-			ta.CancelTimer(t)
+			if timer, ok := t.Load().(core.ITimer); ok {
+				ta.CancelTimer(timer)
+			}
 		}
 
 		return nil
-	}, nil)
+	}, nil))
 }
 
 func TestActorTimer1(t *testing.T) {
@@ -87,6 +91,11 @@ func TestActorTimer1(t *testing.T) {
 	)
 
 	nod.Init()
+	// Exit the node at test end: stops this actor's timers and clears the
+	// addressbook, so later timer tests (GlobalQuantityLimit=1, shared tick
+	// counters) are not affected by this actor.
+	defer exitNode(nod)
+	atomic.StoreInt32(&tick1, 0)
 
 	t.Run("tick1", func(t *testing.T) {
 		time.Sleep(time.Second * 5)
@@ -117,6 +126,8 @@ func TestActorTimer2(t *testing.T) {
 	)
 
 	nod.Init()
+	defer exitNode(nod)
+	atomic.StoreInt32(&tick2, 0)
 
 	t.Run("tick2", func(t *testing.T) {
 		time.Sleep(time.Second * 5)
@@ -148,6 +159,8 @@ func TestActorTimer3(t *testing.T) {
 	)
 
 	nod.Init()
+	defer exitNode(nod)
+	atomic.StoreInt32(&tick3, 0)
 
 	t.Run("tick3", func(t *testing.T) {
 		time.Sleep(time.Second * 5)
@@ -180,6 +193,8 @@ func TestActorTimer4(t *testing.T) {
 	)
 
 	nod.Init()
+	defer exitNode(nod)
+	atomic.StoreInt32(&tick4, 0)
 
 	t.Run("tick4", func(t *testing.T) {
 		time.Sleep(time.Second * 3)
@@ -209,6 +224,8 @@ func TestActorTimer5(t *testing.T) {
 	)
 
 	nod.Init()
+	defer exitNode(nod)
+	atomic.StoreInt32(&tick5, 0)
 
 	t.Run("tick5", func(t *testing.T) {
 		time.Sleep(time.Second * 3)

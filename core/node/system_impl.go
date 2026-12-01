@@ -24,11 +24,16 @@ import (
 type NormalSystem struct {
 	addressbook *addressbook.AddressBook
 	actoridmap  map[string]core.IActor
-	client      *grpc.Client
-	ps          *pubsub.Pubsub
-	acceptor    *Acceptor
-	loader      core.IActorLoader
-	factory     core.IActorFactory
+	// exitedActors is a tombstone set of actor ids that lived on this node and
+	// have exited. Calls to a tombstoned id fail fast with core.ErrActorExited
+	// instead of falling through to the address book as an "unknown actor".
+	// Re-registering the same id clears the tombstone.
+	exitedActors map[string]struct{}
+	client       *grpc.Client
+	ps           *pubsub.Pubsub
+	acceptor     *Acceptor
+	loader       core.IActorLoader
+	factory      core.IActorFactory
 
 	nodeID   string
 	nodeIP   string
@@ -47,12 +52,13 @@ func buildSystemWithOption(nodId, nodeIp string, nodePort int, loader core.IActo
 	var err error
 
 	sys := &NormalSystem{
-		actoridmap:  make(map[string]core.IActor),
-		nodeID:      nodId,
-		nodeIP:      nodeIp,
-		nodePort:    nodePort,
-		trac:        trac,
-		callTimeout: time.Second * 5,
+		actoridmap:   make(map[string]core.IActor),
+		exitedActors: make(map[string]struct{}),
+		nodeID:       nodId,
+		nodeIP:       nodeIp,
+		nodePort:     nodePort,
+		trac:         trac,
+		callTimeout:  time.Second * 5,
 	}
 
 	if loader == nil || factory == nil {
@@ -145,6 +151,7 @@ func (sys *NormalSystem) Register(ctx context.Context, builder core.IActorBuilde
 
 	sys.Lock()
 	sys.actoridmap[builder.GetID()] = actor
+	delete(sys.exitedActors, builder.GetID()) // re-register clears the exit tombstone
 	sys.Unlock()
 
 	log.InfoF("braid.system node %v register %v %v succ", sys.addressbook.NodeID, builder.GetType(), builder.GetID())
@@ -163,9 +170,11 @@ func (sys *NormalSystem) Unregister(id, ty string) error {
 		// Call Exit on the actor
 		actor.Exit()
 
-		// Remove the actor from the map
+		// Remove the actor from the map and leave a tombstone so later calls
+		// fail fast with a clear reason instead of an "unknown actor" lookup.
 		sys.Lock()
 		delete(sys.actoridmap, id)
+		sys.exitedActors[id] = struct{}{}
 		sys.Unlock()
 	}
 
@@ -246,10 +255,15 @@ func (sys *NormalSystem) Call(idOrSymbol, actorType, event string, mw *msg.Wrapp
 		// First, check if it's a local call
 		sys.RLock()
 		actorp, ok := sys.actoridmap[idOrSymbol]
+		_, exited := sys.exitedActors[idOrSymbol]
 		sys.RUnlock()
 
 		if ok {
 			return sys.localCall(actorp, mw)
+		}
+
+		if exited {
+			return fmt.Errorf("%w: actor id %v ty %v cannot serve call event %v", core.ErrActorExited, idOrSymbol, actorType, event)
 		}
 
 		// If not local, get from addressbook
@@ -411,10 +425,15 @@ func (sys *NormalSystem) Send(idOrSymbol, actorType, event string, mw *msg.Wrapp
 		// First, check if it's a local call
 		sys.RLock()
 		actorp, ok := sys.actoridmap[idOrSymbol]
+		_, exited := sys.exitedActors[idOrSymbol]
 		sys.RUnlock()
 
 		if ok {
 			return actorp.Received(mw)
+		}
+
+		if exited {
+			return fmt.Errorf("%w: actor id %v ty %v cannot serve send event %v", core.ErrActorExited, idOrSymbol, actorType, event)
 		}
 
 		// If not local, get from addressbook

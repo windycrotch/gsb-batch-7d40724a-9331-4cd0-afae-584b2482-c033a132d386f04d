@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -17,7 +18,9 @@ type process struct {
 	sys core.ISystem
 }
 
-var pcs *process
+// pcs holds the most recently built process. Stored atomically: tests and
+// multi-node setups may build processes from concurrent goroutines.
+var pcs atomic.Pointer[process]
 
 func BuildProcessWithOption(opts ...core.NodeOption) core.INode {
 
@@ -29,16 +32,17 @@ func BuildProcessWithOption(opts ...core.NodeOption) core.INode {
 		opt(&p)
 	}
 
-	pcs = &process{
+	proc := &process{
 		sys: buildSystemWithOption(p.ID, p.Ip, p.Port, p.Loader, p.Factory, p.Tracer),
 		p:   p,
 	}
+	pcs.Store(proc)
 
-	return pcs
+	return proc
 }
 
 func Get() core.INode {
-	return pcs
+	return pcs.Load()
 }
 
 func (pn *process) ID() string {

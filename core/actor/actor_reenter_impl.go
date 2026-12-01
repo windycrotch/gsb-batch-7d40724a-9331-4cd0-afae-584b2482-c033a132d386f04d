@@ -26,8 +26,15 @@ func (f *Future) Then(callback func(mw *msg.Wrapper)) core.IFuture {
 	defer f.mutex.Unlock()
 
 	if f.IsCompleted() {
-		go callback(f.result)
-		return NewFuture()
+		// Already resolved: run the callback and complete the chained future
+		// with the same result, otherwise .Then(...).Then(...) chains would
+		// hang on a future that can never complete.
+		newFuture := NewFuture()
+		go func() {
+			callback(f.result)
+			newFuture.Complete(f.result)
+		}()
+		return newFuture
 	}
 
 	newFuture := NewFuture()

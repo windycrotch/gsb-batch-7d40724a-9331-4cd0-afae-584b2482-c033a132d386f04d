@@ -103,6 +103,15 @@ func (ab *AddressBook) Unregister(ctx context.Context, id string, weight int) er
 	// get address info first
 	addrJSON, err := trdredis.HGet(ctx, def.RedisAddressbookIDField, id).Result()
 	if err != nil {
+		if err == redis.Nil {
+			// The remote record is already gone (cleaned up by another path).
+			// Still drop the local record so a later re-register of the same
+			// id is not blocked by stale state.
+			ab.Lock()
+			delete(ab.IDMap, id)
+			ab.Unlock()
+			return nil
+		}
 		return fmt.Errorf("address not found for id: %s", id)
 	}
 

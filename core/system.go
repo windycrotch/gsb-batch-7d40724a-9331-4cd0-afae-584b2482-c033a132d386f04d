@@ -13,6 +13,17 @@ type CreateFunc func(IActorBuilder) IActor
 
 var ErrActorRegisterRepeat = errors.New("[braid.system] register actor repeat")
 
+// ErrActorExiting is returned when a message/call reaches an actor whose exit
+// has already begun. The actor no longer accepts new work, but work that was
+// already accepted is still being drained.
+var ErrActorExiting = errors.New("[braid.actor] actor is exiting")
+
+// ErrActorExited is returned when a message/call reaches an actor that has
+// fully exited (or the tombstone an exited actor left in the system). It is
+// also the error used to force-complete reentrant futures that outlived the
+// actor's exit grace period.
+var ErrActorExited = errors.New("[braid.actor] actor has exited")
+
 type ISystem interface {
 	Register(context.Context, IActorBuilder) (IActor, error)
 	Unregister(id, ty string) error

@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,8 @@ type TimerInfo struct {
 	args     interface{}
 	active   atomic.Bool  // 使用原子操作保证线程安全
 	nextTick atomic.Value // 下次触发时间
+
+	mu sync.Mutex // guards ticker/interval against concurrent Stop/Reset
 }
 
 func (t *TimerInfo) Stop() bool {
@@ -23,12 +26,20 @@ func (t *TimerInfo) Stop() bool {
 		return false
 	}
 	t.active.Store(false)
-	t.ticker.Stop()
+
+	t.mu.Lock()
+	if t.ticker != nil { // one-shot timers (interval <= 0) have no ticker
+		t.ticker.Stop()
+	}
+	t.mu.Unlock()
 
 	return true
 }
 
 func (t *TimerInfo) Reset(interval time.Duration) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if interval > 0 {
 		// 如果 interval 和 t.interval 相同，则不处理
 		if t.interval == interval {
@@ -38,6 +49,9 @@ func (t *TimerInfo) Reset(interval time.Duration) bool {
 	}
 	if t.interval <= 0 {
 		return false
+	}
+	if t.ticker == nil {
+		return false // one-shot timer cannot be reset
 	}
 
 	t.active.Store(true)

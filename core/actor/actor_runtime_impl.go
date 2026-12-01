@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,22 @@ type EventHandler func(*msg.Wrapper) error
 type systemKey struct{}
 type actorKey struct{}
 
+// Runtime exit states (a.closed):
+//   0 - running: messages, reentrant calls and timers are accepted
+//   1 - exiting: new external messages/reentrant calls are rejected, timers are
+//       stopped; accepted work is being drained
+//   2 - closed: the update loop has drained the queues and returned; any late
+//       completion is resolved inline instead of being queued
+const (
+	actorStateRunning int32 = iota
+	actorStateExiting
+	actorStateClosed
+)
+
+// exitDrainTimeout bounds how long Exit waits for accepted work (queued
+// messages + in-flight reentrant calls) to finish before forcing completion.
+const exitDrainTimeout = 10 * time.Second
+
 type Runtime struct {
 	Id           string
 	Ty           string
@@ -34,9 +51,14 @@ type Runtime struct {
 	chains       map[string]core.IChain
 	recovery     RecoveryFunc
 
-	timers    map[core.ITimer]struct{}
+	timerMu sync.Mutex // guards timers
+	timers  map[core.ITimer]struct{}
+
 	timerChan chan core.ITimer
 	//timerWg   sync.WaitGroup // 用于等待所有 timer goroutine 退出
+
+	pendingMu      sync.Mutex // guards pendingReenter
+	pendingReenter map[*Future]struct{}
 
 	actorCtx *actorContext
 }
@@ -52,7 +74,7 @@ func (a *Runtime) ID() string {
 func (a *Runtime) Init(ctx context.Context) {
 	a.q = mpsc.New()
 	a.reenterQueue = mpsc.New()
-	atomic.StoreInt32(&a.closed, 0) // 初始化closed状态为0（未关闭）
+	atomic.StoreInt32(&a.closed, actorStateRunning) // 初始化closed状态为0（未关闭）
 	a.closeCh = make(chan struct{})
 	a.shutdownCh = make(chan struct{})
 	a.chains = make(map[string]core.IChain)
@@ -66,6 +88,7 @@ func (a *Runtime) Init(ctx context.Context) {
 
 	a.timers = make(map[core.ITimer]struct{})
 	a.timerChan = make(chan core.ITimer, 1024)
+	a.pendingReenter = make(map[*Future]struct{})
 
 	go a.update()
 }
@@ -98,24 +121,56 @@ func (a *Runtime) OnTimer(dueTime int64, interval int64, f func(interface{}) err
 		time.Duration(interval)*time.Millisecond,
 		f, args)
 
+	a.timerMu.Lock()
 	a.timers[info] = struct{}{}
-	//a.timerWg.Add(1)
+	a.timerMu.Unlock()
 
 	go func() {
-		//defer a.timerWg.Done()
+		// fire pushes one tick to the update loop; returns false when the actor
+		// is shutting down (no business callback may cross the exit boundary)
+		fire := func() bool {
+			select {
+			case a.timerChan <- info:
+				return true
+			case <-a.shutdownCh:
+				return false
+			}
+		}
 
 		// 如果 dueTime 大于 0，使用 dueTime 进行第一次触发
 		if info.dueTime > 0 {
-			<-time.After(info.dueTime)
-			a.timerChan <- info
+			select {
+			case <-time.After(info.dueTime):
+			case <-a.shutdownCh:
+				return
+			}
+			if !fire() {
+				return
+			}
 		}
 
+		// interval <= 0 means a one-shot timer; never build a ticker with a
+		// non-positive interval (time.NewTicker panics)
+		if info.interval <= 0 {
+			if info.dueTime <= 0 {
+				fire() // immediate one-shot
+			}
+			return
+		}
+
+		// The ticker starts only after the optional dueTime fire, preserving
+		// the original trigger cadence. Guarded by info.mu because Stop/Reset
+		// access the ticker from other goroutines.
+		info.mu.Lock()
 		info.ticker = time.NewTicker(info.interval)
+		info.mu.Unlock()
 
 		for {
 			select {
 			case <-info.ticker.C:
-				a.timerChan <- info
+				if !fire() {
+					return
+				}
 			case <-a.shutdownCh:
 				return
 			}
@@ -133,7 +188,26 @@ func (a *Runtime) CancelTimer(t core.ITimer) {
 	log.InfoF("[braid.timer] %v timer cancel", a.Id)
 
 	t.Stop()
+
+	a.timerMu.Lock()
 	delete(a.timers, t)
+	a.timerMu.Unlock()
+}
+
+// stopAllTimers stops every registered timer. Called at the beginning of Exit
+// so that no timer business callback can fire after the exit boundary.
+func (a *Runtime) stopAllTimers() {
+	a.timerMu.Lock()
+	timers := make([]core.ITimer, 0, len(a.timers))
+	for t := range a.timers {
+		timers = append(timers, t)
+	}
+	a.timers = make(map[core.ITimer]struct{})
+	a.timerMu.Unlock()
+
+	for _, t := range timers {
+		t.Stop()
+	}
 }
 
 // Sub subscribes to a message
@@ -177,10 +251,10 @@ func (a *Runtime) Received(mw *msg.Wrapper) error {
 		}
 	}
 
-	if atomic.LoadInt32(&a.closed) != 0 {
+	if atomic.LoadInt32(&a.closed) != actorStateRunning {
 		// Actor已关闭，不处理消息，也不增加计数器
-		log.WarnF("actor %v is closed, message %v will be ignored", a.Id, mw.Req.Header.Event)
-		return fmt.Errorf("actor %v is closed", a.Id)
+		log.WarnF("actor %v is exiting, message %v will be rejected", a.Id, mw.Req.Header.Event)
+		return fmt.Errorf("%w: actor %v rejects event %v", core.ErrActorExiting, a.Id, mw.Req.Header.Event)
 	}
 
 	mw.GetWg().Add(1)
@@ -197,6 +271,22 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 	rmw.Req.Header.PrevActorType = a.Ty
 
 	reenterFuture := NewFuture()
+
+	// From the exit boundary on, no new reentrant call is accepted; the caller
+	// gets an immediately completed, recognizable error instead of a hang.
+	if atomic.LoadInt32(&a.closed) != actorStateRunning {
+		reenterFuture.Complete(&msg.Wrapper{
+			Ctx: rmw.Ctx,
+			Err: fmt.Errorf("%w: actor %v rejects reenter call %v.%v", core.ErrActorExiting, a.Id, actorType, event),
+		})
+		return reenterFuture
+	}
+
+	// Track the future so Exit can force-complete it if it outlives the drain
+	// grace period. The future untracks itself on any completion.
+	a.trackReenter(reenterFuture)
+	reenterFuture.Then(func(*msg.Wrapper) { a.untrackReenter(reenterFuture) })
+
 	callFuture := NewFuture()
 
 	deadline, ok := rmw.Ctx.Deadline()
@@ -221,6 +311,16 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 			}
 
 			reenterFuture.Complete(errWrapper)
+		case <-ctx.Done():
+			// Internal timeout: bound the wait even if the caller's context has
+			// no deadline. On the normal path cancel() runs only after
+			// callFuture completes, so a successful call never lands here.
+			if !callFuture.IsCompleted() {
+				reenterFuture.Complete(&msg.Wrapper{
+					Ctx: rmw.Ctx,
+					Err: fmt.Errorf("reenter call to %v.%v timed out: %w", actorType, event, ctx.Err()),
+				})
+			}
 		case <-callFuture.done:
 		}
 	}()
@@ -250,6 +350,14 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 		reenterMsg := &reenterMessage{
 			action: func(mw *msg.Wrapper) error {
 
+				// Already resolved (caller ctx canceled, internal timeout, or
+				// exit force-completion): a late response must not mutate the
+				// caller's wrapper anymore — user Then callbacks may be
+				// reading it concurrently.
+				if reenterFuture.IsCompleted() {
+					return nil
+				}
+
 				defer func() {
 					if r := recover(); r != nil {
 						log.ErrorF("panic in ReenterCall: %v", r)
@@ -271,40 +379,131 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 			msg: ret,
 		}
 
+		if atomic.LoadInt32(&a.closed) == actorStateClosed {
+			// The update loop is gone; resolve inline so the future still
+			// reaches a deterministic state instead of hanging in the queue.
+			reenterMsg.action(ret)
+			return
+		}
+
 		a.reenterQueue.Push(reenterMsg)
 	})
 
 	return reenterFuture
 }
 
-func (a *Runtime) update() {
-	checkClose := func() {
-		timeout := time.After(10 * time.Second)
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
+func (a *Runtime) trackReenter(f *Future) {
+	a.pendingMu.Lock()
+	a.pendingReenter[f] = struct{}{}
+	a.pendingMu.Unlock()
+}
 
-		for !a.q.Empty() || !a.reenterQueue.Empty() {
-			select {
-			case <-timeout:
-				log.WarnF("[braid.actor] %s force close due to timeout waiting for queue to empty remaining %v", a.Id, a.q.Count())
-				goto ForceClose
-			case <-ticker.C:
-				continue
-			}
+func (a *Runtime) untrackReenter(f *Future) {
+	a.pendingMu.Lock()
+	delete(a.pendingReenter, f)
+	a.pendingMu.Unlock()
+}
+
+func (a *Runtime) reenterPendingCount() int {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	return len(a.pendingReenter)
+}
+
+// failPendingReenters force-completes every reentrant future still in flight
+// with a recognizable error. Called once the update loop has stopped, so no
+// caller can remain blocked on a future that will never be resolved.
+func (a *Runtime) failPendingReenters() {
+	a.pendingMu.Lock()
+	pending := make([]*Future, 0, len(a.pendingReenter))
+	for f := range a.pendingReenter {
+		pending = append(pending, f)
+	}
+	a.pendingMu.Unlock()
+
+	for _, f := range pending {
+		f.Complete(&msg.Wrapper{
+			Ctx: context.Background(),
+			Err: fmt.Errorf("%w: actor %v exited with reenter call in flight", core.ErrActorExited, a.Id),
+		})
+	}
+}
+
+// drainQueues is invoked by the update loop right before it returns, while it
+// is still the only consumer of the queues. Queued messages are completed with
+// a deterministic error so blocked callers unblock; queued reenter completions
+// are executed so their futures resolve.
+func (a *Runtime) drainQueues() {
+	for {
+		m := a.q.Pop()
+		if m == nil {
+			break
 		}
+		if mw, ok := m.(*msg.Wrapper); ok {
+			mw.Err = fmt.Errorf("%w: actor %v discarded queued event %v", core.ErrActorExited, a.Id, mw.Req.Header.Event)
+			mw.GetWg().Done()
+		}
+	}
+	for {
+		m := a.reenterQueue.Pop()
+		if m == nil {
+			break
+		}
+		if rm, ok := m.(*reenterMessage); ok {
+			rm.action(rm.msg.(*msg.Wrapper))
+		}
+	}
+}
 
-	ForceClose:
-		if atomic.CompareAndSwapInt32(&a.closed, 1, 2) {
-			log.InfoF("[braid.actor] %s closing channel", a.Id)
-			close(a.closeCh)
+// checkClose waits (bounded by exitDrainTimeout) for accepted work to drain:
+// queued messages, queued reenter completions and in-flight reentrant calls.
+// It is started by Exit at the exit boundary — not by the update loop, which
+// may be busy inside a long handler — so the drain window is measured from
+// the moment the exit begins.
+func (a *Runtime) checkClose() {
+	timeout := time.After(exitDrainTimeout)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	// Count() is atomic and safe to poll from here; Empty()/Pop() are
+	// single-consumer only and must stay in the update goroutine.
+	for a.q.Count() > 0 || a.reenterQueue.Count() > 0 || a.reenterPendingCount() > 0 {
+		select {
+		case <-timeout:
+			log.WarnF("[braid.actor] %s force close due to timeout waiting for queue to empty remaining %v pending reenter %v", a.Id, a.q.Count(), a.reenterPendingCount())
+			goto ForceClose
+		case <-ticker.C:
+			continue
 		}
 	}
 
+ForceClose:
+	if atomic.CompareAndSwapInt32(&a.closed, actorStateExiting, actorStateClosed) {
+		log.InfoF("[braid.actor] %s closing channel", a.Id)
+		close(a.closeCh)
+	}
+}
+
+func (a *Runtime) update() {
 	for {
+		// Give the closed signal priority: select picks randomly among ready
+		// cases, so without this a busy queue could postpone (or starve) the
+		// exit boundary indefinitely.
+		select {
+		case <-a.closeCh:
+			log.DebugF("[braid.actor] %s exiting closed", a.Id)
+			a.drainQueues()
+			return
+		default:
+		}
+
 		select {
 		case timerInfo := <-a.timerChan:
-			if atomic.LoadInt32(&a.closed) != 0 {
+			if atomic.LoadInt32(&a.closed) != actorStateRunning {
 				continue
+			}
+			if !timerInfo.IsActive() {
+				continue // cancelled before the queued tick was consumed
 			}
 			func() {
 				defer func() {
@@ -351,27 +550,47 @@ func (a *Runtime) update() {
 				reenterMsg.action(reenterMsg.msg.(*msg.Wrapper))
 			}
 
-		case <-a.shutdownCh:
-			if atomic.CompareAndSwapInt32(&a.closed, 0, 1) {
-				log.DebugF("[braid.actor] %s exiting check close %v", a.Id, atomic.LoadInt32(&a.closed))
-				go checkClose()
-			}
 		case <-a.closeCh:
 			log.DebugF("[braid.actor] %s exiting closed", a.Id)
+			a.drainQueues()
 			return
 		}
 	}
 }
 
+// Exit transitions the actor through a well-defined exit boundary:
+//
+//  1. the actor stops accepting new external messages and reentrant calls
+//     (they fail fast with core.ErrActorExiting);
+//  2. all timers are stopped, so no business callback fires after this point;
+//  3. accepted messages and in-flight reentrant calls are drained within
+//     exitDrainTimeout — completed normally when possible, otherwise
+//     force-completed with core.ErrActorExited.
+//
+// Exit is idempotent: concurrent or repeated calls block until the first
+// exit completes and then return.
 func (a *Runtime) Exit() {
-	log.DebugF("[braid.actor] %s exiting state %v remaining msg %v", a.Id, atomic.LoadInt32(&a.closed), a.q.Count())
-	close(a.shutdownCh) // 发送关闭信号
-	<-a.closeCh         // 等待所有消息处理完毕
-
-	for t := range a.timers {
-		a.CancelTimer(t)
+	if !atomic.CompareAndSwapInt32(&a.closed, actorStateRunning, actorStateExiting) {
+		// Another Exit is in progress (or done); wait for the boundary.
+		// Note: Exit waits for the queues to drain (closeCh), not for the
+		// update loop to return, so an actor can safely unregister itself
+		// from inside its own handler without deadlocking.
+		<-a.closeCh
+		return
 	}
-	//a.timerWg.Wait()
+
+	log.DebugF("[braid.actor] %s exiting state %v remaining msg %v", a.Id, atomic.LoadInt32(&a.closed), a.q.Count())
+
+	// Stop timers first: no business callback may fire after the exit begins.
+	a.stopAllTimers()
+
+	close(a.shutdownCh) // 通知 timer goroutine 退出
+	go a.checkClose()   // 从退出边界开始计算排空窗口
+	<-a.closeCh         // 等待队列排空（有界：exitDrainTimeout 后强制关闭）
+
+	// Any reentrant call that outlived the drain window gets a deterministic
+	// error instead of hanging its caller forever.
+	a.failPendingReenters()
 
 	log.InfoF("[braid.actor] %s has exited", a.Id)
 }

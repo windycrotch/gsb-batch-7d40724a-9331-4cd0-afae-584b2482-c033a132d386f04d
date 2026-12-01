@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,12 +39,12 @@ func TestReenter(t *testing.T) {
 	time.Sleep(time.Second)
 
 	t.Run("Normal Case", func(t *testing.T) {
-		mock.RecenterCalcValue = 0
+		atomic.StoreInt32(&mock.RecenterCalcValue, 0)
 		err := nod.System().Call("mocka", "mocka", "reenter",
 			msg.NewBuilder(context.TODO()).Build())
 		assert.Nil(t, err)
 		time.Sleep(time.Second)
-		assert.Equal(t, int32(8), mock.RecenterCalcValue) // (2 + 2) * 2
+		assert.Equal(t, int32(8), atomic.LoadInt32(&mock.RecenterCalcValue)) // (2 + 2) * 2
 	})
 
 	t.Run("Timeout Case", func(t *testing.T) {
@@ -59,13 +60,16 @@ func TestReenter(t *testing.T) {
 	})
 
 	t.Run("Timeout chain", func(t *testing.T) {
-		mock.RecenterCalcValue = 0
+		atomic.StoreInt32(&mock.RecenterCalcValue, 0)
 
 		err := nod.System().Call("mocka", "mocka", "chain", msg.NewBuilder(context.TODO()).Build())
 		assert.Nil(t, err)
 
 		assert.Nil(t, err)
-		time.Sleep(time.Second)
-		assert.Equal(t, int32(18), mock.RecenterCalcValue) // ((2 + 2) * 2) + 10
+		// mockb is still busy with the previous subtest's 5s "timeout"
+		// handler (actors process messages sequentially), so give the chain
+		// enough time to finish instead of racing it.
+		time.Sleep(2 * time.Second)
+		assert.Equal(t, int32(18), atomic.LoadInt32(&mock.RecenterCalcValue)) // ((2 + 2) * 2) + 10
 	})
 }
