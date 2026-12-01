@@ -1,10 +1,17 @@
 {{ if .NoStream }}
 
-<div id="nostream" class="columns">
+<div id="nostream" data-nostream="true" class="columns">
 	<div class="column notif">
 		<article class="notification is-danger is-link">
+			<h1 class="title is-4">No live stream</h1>
 			There is no stream for the given Stream Link. <br>
-			Please join another stream room.
+			The room has been closed after everyone left, so this link no
+			longer points at an active broadcast.
+			<br><br>
+			Please join another stream room or
+			<a href="/room/create" class="button is-link is-small">
+				<strong>create your own room</strong>
+			</a>.
 		</article>
 	</div>
 </div>

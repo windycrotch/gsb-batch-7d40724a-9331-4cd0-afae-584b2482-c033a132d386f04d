@@ -21,14 +21,20 @@ var (
 	key  = flag.String("key", "", "")
 )
 
-func Run() error {
-	flag.Parse()
-
-	if *addr == ":" {
-		*addr = ":8080"
+// NewApp builds the Fiber application and registers all routes. It is
+// separated from Run so integration tests can serve the real application on
+// an ephemeral listener.
+func NewApp() *fiber.App {
+	viewsDir := os.Getenv("VIEWS_DIR")
+	if viewsDir == "" {
+		viewsDir = "./views"
+	}
+	assetsDir := os.Getenv("ASSETS_DIR")
+	if assetsDir == "" {
+		assetsDir = "./assets"
 	}
 
-	engine := html.New("./views", ".html")
+	engine := html.New(viewsDir, ".html")
 	app := fiber.New(fiber.Config{Views: engine})
 	app.Use(logger.New())
 	app.Use(cors.New())
@@ -36,32 +42,57 @@ func Run() error {
 	app.Get("/", handlers.Welcome)
 	app.Get("/room/create", handlers.RoomCreate)
 	app.Get("/room/:uuid", handlers.Room)
-	app.Get("/room/:uuid/websocket", websocket.New(handlers.RoomWebsocket, websocket.Config{
+	app.Get("/room/:uuid/websocket", handlers.GuardRoomWS(websocket.New(handlers.RoomWebsocket, websocket.Config{
 		HandshakeTimeout: 10 * time.Second,
-	}))
+	})))
 	app.Get("/room/:uuid/chat", handlers.RoomChat)
-	app.Get("/room/:uuid/chat/websocket", websocket.New(handlers.RoomChatWebsocket))
-	app.Get("/room/:uuid/viewer/websocket", websocket.New(handlers.RoomViewerWebsocket))
+	app.Get("/room/:uuid/chat/websocket", handlers.GuardRoomWS(websocket.New(handlers.RoomChatWebsocket)))
+	app.Get("/room/:uuid/viewer/websocket", handlers.GuardRoomWS(websocket.New(handlers.RoomViewerWebsocket)))
 	app.Get("/stream/:suuid", handlers.Stream)
-	app.Get("/stream/:suuid/websocket", websocket.New(handlers.StreamWebsocket, websocket.Config{
+	app.Get("/stream/:suuid/websocket", handlers.GuardStreamWS(websocket.New(handlers.StreamWebsocket, websocket.Config{
 		HandshakeTimeout: 10 * time.Second,
-	}))
-	app.Get("/stream/:suuid/chat/websocket", websocket.New(handlers.StreamChatWebsocket))
-	app.Get("/stream/:suuid/viewer/websocket", websocket.New(handlers.StreamViewerWebsocket))
-	app.Static("/", "./assets")
+	})))
+	app.Get("/stream/:suuid/chat/websocket", handlers.GuardStreamWS(websocket.New(handlers.StreamChatWebsocket)))
+	app.Get("/stream/:suuid/viewer/websocket", handlers.GuardStreamWS(websocket.New(handlers.StreamViewerWebsocket)))
+	app.Static("/", assetsDir)
 
 	w.Rooms = make(map[string]*w.Room)
 	w.Streams = make(map[string]*w.Room)
 	go dispatchKeyFrames()
+	return app
+}
+
+func Run() error {
+	flag.Parse()
+
+	if *addr == ":" {
+		*addr = ":8080"
+	}
+
+	app := NewApp()
 	if *cert != "" {
 		return app.ListenTLS(*addr, *cert, *key)
 	}
 	return app.Listen(*addr)
 }
 
+// dispatchKeyFrames periodically requests key frames from every live room.
+// The room list is snapshotted under the registry read lock because rooms
+// are created and reclaimed concurrently; dispatching outside the lock
+// avoids holding RoomsLock during WebRTC writes.
 func dispatchKeyFrames() {
-	for range time.NewTicker(time.Second * 3).C {
+	ticker := time.NewTicker(time.Second * 3)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		w.RoomsLock.RLock()
+		rooms := make([]*w.Room, 0, len(w.Rooms))
 		for _, room := range w.Rooms {
+			rooms = append(rooms, room)
+		}
+		w.RoomsLock.RUnlock()
+
+		for _, room := range rooms {
 			room.Peers.DispatchKeyFrame()
 		}
 	}

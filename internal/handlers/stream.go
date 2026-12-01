@@ -10,29 +10,29 @@ import (
 	"github.com/gofiber/websocket/v2"
 )
 
+// Stream renders the live-stream page for a stream mapping key. When the
+// room (and therefore its stream mapping) has been reclaimed it renders the
+// explicit NoStream state instead of a blank page or an error.
 func Stream(c *fiber.Ctx) error {
 	suuid := c.Params("suuid")
 	if suuid == "" {
-		c.Status(400)
+		c.Status(fiber.StatusBadRequest)
 		return nil
 	}
 
-	ws := "ws"
+	wsScheme := "ws"
 	if os.Getenv("ENVIRONMENT") == "PRODUCTION" {
-		ws = "wss"
+		wsScheme = "wss"
 	}
 
-	w.RoomsLock.Lock()
-	if _, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
+	if room := w.GetStream(suuid); room != nil {
 		return c.Render("stream", fiber.Map{
-			"StreamWebsocketAddr": fmt.Sprintf("%s://%s/stream/%s/websocket", ws, c.Hostname(), suuid),
-			"ChatWebsocketAddr":   fmt.Sprintf("%s://%s/stream/%s/chat/websocket", ws, c.Hostname(), suuid),
-			"ViewerWebsocketAddr": fmt.Sprintf("%s://%s/stream/%s/viewer/websocket", ws, c.Hostname(), suuid),
+			"StreamWebsocketAddr": fmt.Sprintf("%s://%s/stream/%s/websocket", wsScheme, c.Hostname(), suuid),
+			"ChatWebsocketAddr":   fmt.Sprintf("%s://%s/stream/%s/chat/websocket", wsScheme, c.Hostname(), suuid),
+			"ViewerWebsocketAddr": fmt.Sprintf("%s://%s/stream/%s/viewer/websocket", wsScheme, c.Hostname(), suuid),
 			"Type":                "stream",
 		}, "layouts/main")
 	}
-	w.RoomsLock.Unlock()
 
 	return c.Render("stream", fiber.Map{
 		"NoStream": "true",
@@ -46,13 +46,14 @@ func StreamWebsocket(c *websocket.Conn) {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		w.StreamConn(c, stream.Peers)
+	room := w.AcquireStream(suuid)
+	if room == nil {
+		rejectClosedWebsocket(c, "stream does not exist or has been closed")
 		return
 	}
-	w.RoomsLock.Unlock()
+	defer w.ReleaseRoom(room)
+
+	w.StreamConn(c, room.Peers)
 }
 
 func StreamViewerWebsocket(c *websocket.Conn) {
@@ -61,28 +62,49 @@ func StreamViewerWebsocket(c *websocket.Conn) {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		viewerConn(c, stream.Peers)
+	room := w.AcquireStream(suuid)
+	if room == nil {
+		rejectClosedWebsocket(c, "stream does not exist or has been closed")
 		return
 	}
-	w.RoomsLock.Unlock()
+	defer w.ReleaseRoom(room)
+
+	viewerConn(c, room.Peers)
 }
 
 func viewerConn(c *websocket.Conn, p *w.Peers) {
+	defer c.Close()
+
+	// Read pump so a closed viewer is detected immediately rather than at
+	// the next one-second count tick.
+	disconnected := make(chan struct{})
+	go func() {
+		defer close(disconnected)
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-	defer c.Close()
 
 	for {
 		select {
+		case <-disconnected:
+			return
 		case <-ticker.C:
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
+			writer, err := c.Conn.NextWriter(websocket.TextMessage)
 			if err != nil {
 				return
 			}
-			w.Write([]byte(fmt.Sprintf("%d", len(p.Connections))))
+			if _, err := writer.Write([]byte(fmt.Sprintf("%d", p.PeerCount()))); err != nil {
+				return
+			}
+			if err := writer.Close(); err != nil {
+				return
+			}
 		}
 	}
 }

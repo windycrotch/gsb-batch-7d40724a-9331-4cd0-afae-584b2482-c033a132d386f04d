@@ -1,3 +1,23 @@
+{{ if .NoRoom }}
+
+<div id="noroom" class="columns">
+	<div class="column notif">
+		<article class="notification is-danger is-link">
+			<h1 class="title is-4">Room not found</h1>
+			This room link is no longer active. The room was automatically
+			closed after its last participant and chat connections left, and
+			its live stream mapping was removed.
+			<br><br>
+			<a href="/room/create" class="button is-link">
+				<strong>Create a new room</strong>
+			</a>
+			<a href="/" class="button is-light">Back to home</a>
+		</article>
+	</div>
+</div>
+
+{{ else }}
+
 {{ template "partials/chat" . }}
 
 <div class="viewer">
@@ -47,3 +67,5 @@
 <script src="/javascript/chat.js"></script>
 <script src="/javascript/viewer.js"></script>
 <script src="//cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+
+{{ end }}

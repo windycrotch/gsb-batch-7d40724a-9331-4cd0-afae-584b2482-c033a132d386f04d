@@ -39,8 +39,19 @@ var (
 )
 
 type Room struct {
+	UUID  string
+	SUUID string
 	Peers *Peers
 	Hub   *chat.Hub
+
+	// active is the number of currently admitted WebSocket handler
+	// connections (room/stream signaling, chat and viewer count). It is
+	// guarded by the package-level RoomsLock together with the Rooms and
+	// Streams maps. When it returns to zero the room is reclaimed.
+	active int
+	// closed is set when the room has been removed from both registry maps.
+	// Guarded by RoomsLock.
+	closed bool
 }
 
 type Peers struct {
@@ -90,6 +101,29 @@ func (p *Peers) RemoveTrack(t *webrtc.TrackLocalStaticRTP) {
 	}()
 
 	delete(p.TrackLocals, t.ID())
+}
+
+// RemovePeer removes exactly the given peer connection state from the list.
+// It is used when a signaling WebSocket handler exits so that the peer list
+// (and the viewer count derived from it) stays accurate without waiting for
+// the lazy closed-state sweep inside SignalPeerConnections.
+func (p *Peers) RemovePeer(peer PeerConnectionState) {
+	p.ListLock.Lock()
+	defer p.ListLock.Unlock()
+
+	for i := range p.Connections {
+		if p.Connections[i].PeerConnection == peer.PeerConnection {
+			p.Connections = append(p.Connections[:i], p.Connections[i+1:]...)
+			return
+		}
+	}
+}
+
+// PeerCount returns the number of peer connections currently registered.
+func (p *Peers) PeerCount() int {
+	p.ListLock.RLock()
+	defer p.ListLock.RUnlock()
+	return len(p.Connections)
 }
 
 func (p *Peers) SignalPeerConnections() {

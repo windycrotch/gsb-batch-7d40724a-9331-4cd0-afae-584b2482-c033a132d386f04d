@@ -44,6 +44,14 @@ func StreamConn(c *websocket.Conn, p *Peers) {
 
 	log.Println(p.Connections)
 
+	// Remove this peer when the stream signaling connection ends so the
+	// peer list and viewer count stay accurate. Runs before the deferred
+	// PeerConnection.Close (LIFO defer order).
+	defer func() {
+		p.RemovePeer(newPeer)
+		p.SignalPeerConnections()
+	}()
+
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
 			return

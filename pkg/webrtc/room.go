@@ -45,6 +45,16 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 
 	log.Println(p.Connections)
 
+	// Remove this peer as soon as the signaling connection ends, and let
+	// the remaining peers renegotiate. This keeps Peers.Connections (and
+	// the viewer count derived from it) accurate without relying on the
+	// lazy closed-entry sweep. Registered after the PC close defer so it
+	// runs first on return (defers are LIFO).
+	defer func() {
+		p.RemovePeer(newPeer)
+		p.SignalPeerConnections()
+	}()
+
 	// Trickle ICE. Emit server candidate to client
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
