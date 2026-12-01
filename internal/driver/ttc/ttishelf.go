@@ -152,6 +152,84 @@ func (s *ttiShelf[T]) isInTransaction() bool {
 	return true
 }
 
+// transactionLifecyclePhase is the single, shared classification of the
+// transaction state used by every transaction entry point (BeginTx, Commit,
+// Rollback and the connection-return rollback callback). It deliberately
+// distinguishes states that a single local boolean cannot:
+//   - no transaction is registered locally;
+//   - the start message has only been queued and may never have reached the
+//     server;
+//   - an ending operation has been sent but no terminal server state was
+//     received;
+//   - the server reports the transaction as active;
+//   - the server has already ended the transaction even though the local
+//     registration has not been updated yet.
+type transactionLifecyclePhase uint8
+
+const (
+	// noTransactionPhase means no transaction is registered on the connection.
+	noTransactionPhase transactionLifecyclePhase = iota
+	// startPendingPhase means the OTXSE start has been queued but has not been
+	// flushed, so the server may not have seen it yet.
+	startPendingPhase
+	// serverActivePhase means the server has acknowledged the transaction start
+	// and still holds an active transaction.
+	serverActivePhase
+	// endingPendingPhase means an OTXEN ending operation has been sent but no
+	// terminal state (TTIOER/TTISTA) has been received, so the server outcome is
+	// unknown.
+	endingPendingPhase
+	// serverEndedPendingLocalPhase means the server has acknowledged the end but
+	// the local registration has not been cleared yet.
+	serverEndedPendingLocalPhase
+)
+
+// currentTransactionLifecyclePhase classifies the registered transaction using
+// the wire-level state machine rather than a single local flag. Every
+// transaction entry point must use this classification so that the message
+// queue, the end-operation state and the server acknowledgment are interpreted
+// consistently.
+//
+// Returns:
+//   - transactionLifecyclePhase: The shared lifecycle classification; it is
+//     noTransactionPhase when no transaction is registered.
+func (s *ttiShelf[T]) currentTransactionLifecyclePhase() transactionLifecyclePhase {
+	tx := s.getTransaction()
+	if tx == nil {
+		return noTransactionPhase
+	}
+
+	// A prepared sessionless transaction is only registered locally; its start
+	// operation has not been queued yet and it does not exist on the server.
+	if sessionlessTx, ok := tx.(*sessionlessTransaction); ok &&
+		sessionlessTx.currentTransactionState() == transactionPrepared {
+		return noTransactionPhase
+	}
+
+	switch tx.currentTransactionState() {
+	case transactionStartedClient:
+		// The start is a deferred piggyback. Until it is flushed the server may
+		// never have received it; once flushed it is in flight and the first
+		// round-trip response acknowledges it.
+		if tx.startMessageFlushed() {
+			return serverActivePhase
+		}
+		return startPendingPhase
+	case transactionStartedServer:
+		return serverActivePhase
+	case transactionEndedClient:
+		// The ending operation was sent but no terminal state has been received,
+		// so the server outcome is unknown.
+		return endingPendingPhase
+	case transactionEndedServer:
+		// The server acknowledged the end; local unregistration is the only step
+		// that may still be pending.
+		return serverEndedPendingLocalPhase
+	default:
+		return noTransactionPhase
+	}
+}
+
 // registerTransaction registers the current transaction.
 //
 // Parameters:

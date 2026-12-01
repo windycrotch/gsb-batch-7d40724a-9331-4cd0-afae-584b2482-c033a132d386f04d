@@ -358,6 +358,15 @@ func (ms *MessageStreamer) Flush(ctx context.Context) error {
 		common.Odl.Warn("Failed to flush, can't flush underlying layer", "error", err)
 		return common.NewOracleError(oracleErrors.StreamerWriteError, err, nil)
 	}
+
+	// Every queued message, including a deferred OTXSE transaction start, has now
+	// left the outgoing queue. Record that the start has been sent so the
+	// transaction state machine no longer treats it as a purely local, unflushed
+	// start. A later end-of-call status still determines server acknowledgment.
+	if currentTransaction := ms.shelf.getTransaction(); currentTransaction != nil &&
+		currentTransaction.currentTransactionState() == transactionStartedClient {
+		currentTransaction.markStartMessageFlushed()
+	}
 	return err
 }
 

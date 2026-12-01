@@ -556,6 +556,17 @@ var testCases = []oracleTest.CategorizedTestCase{
 	{Name: "TestTransactionOperationErrors", Categories: "unitary", Exclusive: false, Fn: TestTransactionOperationErrors},
 	{Name: "TestRunTransactionEndingOperationSetupAndTransportFailures", Categories: "unitary", Exclusive: false, Fn: TestRunTransactionEndingOperationSetupAndTransportFailures},
 	{Name: "TestRunTransactionEndingOperationAdditionalResponsePaths", Categories: "unitary", Exclusive: false, Fn: TestRunTransactionEndingOperationAdditionalResponsePaths},
+	{Name: "TestTransactionLifecyclePhaseClassification", Categories: "unitary", Exclusive: false, Fn: TestTransactionLifecyclePhaseClassification},
+	{Name: "TestBeginTxSecondStartRejectedWithoutSending", Categories: "unitary", Exclusive: false, Fn: TestBeginTxSecondStartRejectedWithoutSending},
+	{Name: "TestConcurrentBeginTxAllowsOnlyOneTransaction", Categories: "unitary", Exclusive: false, Fn: TestConcurrentBeginTxAllowsOnlyOneTransaction},
+	{Name: "TestCommitFailureInvalidatesConnection", Categories: "unitary", Exclusive: false, Fn: TestCommitFailureInvalidatesConnection},
+	{Name: "TestRollbackFailureInvalidatesConnection", Categories: "unitary", Exclusive: false, Fn: TestRollbackFailureInvalidatesConnection},
+	{Name: "TestCommitWriteFailureInvalidatesConnection", Categories: "unitary", Exclusive: false, Fn: TestCommitWriteFailureInvalidatesConnection},
+	{Name: "TestCommitFailureRecoversWhenServerEndedTransaction", Categories: "unitary", Exclusive: false, Fn: TestCommitFailureRecoversWhenServerEndedTransaction},
+	{Name: "TestReturnRollbackFailureInvalidatesConnection", Categories: "unitary", Exclusive: false, Fn: TestReturnRollbackFailureInvalidatesConnection},
+	{Name: "TestReturnRollbackFailureRecoversWhenServerEnded", Categories: "unitary", Exclusive: false, Fn: TestReturnRollbackFailureRecoversWhenServerEnded},
+	{Name: "TestReturnDiscardsTransactionWhoseStartWasNeverSent", Categories: "unitary", Exclusive: false, Fn: TestReturnDiscardsTransactionWhoseStartWasNeverSent},
+	{Name: "TestMessageStreamerFlushMarksStartMessageFlushed", Categories: "unitary", Exclusive: false, Fn: TestMessageStreamerFlushMarksStartMessageFlushed},
 	{Name: "TestConnectionBeginTxStartsOrResumesSessionlessTransaction", Categories: "unitary", Exclusive: false, Fn: TestConnectionBeginTxStartsOrResumesSessionlessTransaction},
 	{Name: "TestConnectionBeginTxRejectsSerializableSessionlessIsolation", Categories: "unitary", Exclusive: false, Fn: TestConnectionBeginTxRejectsSerializableSessionlessIsolation},
 	{Name: "TestConnectionBeginTxPushFailureClearsSessionlessPreparation", Categories: "unitary", Exclusive: false, Fn: TestConnectionBeginTxPushFailureClearsSessionlessPreparation},
@@ -1065,6 +1076,11 @@ type mockStreamer struct {
 	pullMsgs    []common.Message[common.MessageType]
 	pullErr     error
 	pullHook    func(common.Message[common.MessageType])
+	// pullErrHook is invoked on every Pull before the result is returned. It
+	// lets a test mutate the error (and related state) per call, for example to
+	// fail an ending operation and then report that the server ended the
+	// transaction. It receives the error that Pull is about to return.
+	pullErrHook func(currentErr error)
 	drainIn     int
 }
 
@@ -1151,6 +1167,9 @@ func (m *mockStreamer) Pull(_ context.Context, types ...common.MessageType) (com
 		m.pullMsgs = m.pullMsgs[1:]
 	} else {
 		msg, err = m.pullMsg, m.pullErr
+	}
+	if m.pullErrHook != nil {
+		m.pullErrHook(err)
 	}
 	if err == nil && msg != nil && m.pullHook != nil {
 		m.pullHook(msg)

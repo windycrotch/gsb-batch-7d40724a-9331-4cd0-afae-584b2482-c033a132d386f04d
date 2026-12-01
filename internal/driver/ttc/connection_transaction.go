@@ -75,7 +75,16 @@ func (c *connection) Begin() (driver.Tx, error) {
 func (c *connection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	common.Odl.Fine("Starting transaction")
 
-	if c.shelf.isInTransaction() {
+	// Serialize transaction lifecycle access. Two goroutines must never observe
+	// the connection as free at the same time and each queue a start message.
+	c._transactionMutex.Lock()
+	defer c._transactionMutex.Unlock()
+
+	// Use the shared lifecycle classification rather than a single local flag.
+	// A start that has only been queued, an ending operation awaiting its
+	// terminal state, and a server-ended but locally stale transaction are all
+	// handled here through the same judgment.
+	if phase := c.shelf.currentTransactionLifecyclePhase(); phase != noTransactionPhase {
 		return nil, c.shelf.LocalizeError(common.NewOracleError(errors.AlreadyInTransaction, nil, nil))
 	}
 
@@ -98,6 +107,9 @@ func (c *connection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver
 		c.shelf.unregisterTransaction()
 		return nil, err
 	}
+	// The start is a deferred piggyback: it is queued here but not flushed, so
+	// the state remains transactionStartedClient with an unflushed start until a
+	// later round-trip actually sends it.
 	c.shelf.getTransaction().transactionState(transactionStartedClient)
 
 	return tx.(driver.Tx), nil
@@ -237,25 +249,86 @@ func (c *connection) runTransactionEndingOperation(ctx context.Context, operatio
 	}
 }
 
+// handleTransactionEndFailure applies the single, shared decision used by
+// Commit, Rollback and the request-end rollback when an ending operation
+// (OTXEN) fails during the send or read phase.
+//
+// The connection must never return to the pool as reusable while the server
+// outcome of the transaction is unknown. It is therefore invalidated unless the
+// shared lifecycle classification proves that the server has already ended the
+// transaction (for example when an end-of-call status arrived before the read
+// failure). In that recovery case the connection stays reusable.
+//
+// Parameters:
+//   - transaction: Transaction whose ending operation failed.
+//
+// Returns:
+//   - bool: True when the connection was invalidated; false when the server had
+//     already ended the transaction and the connection remains reusable.
+func (c *connection) handleTransactionEndFailure(transaction oracleTx) bool {
+	// The transaction object itself may already carry the server's end
+	// acknowledgment even when it has been unregistered from the shelf. Check it
+	// directly in addition to the shared shelf classification.
+	serverEnded := transaction != nil &&
+		transaction.currentTransactionState() == transactionEndedServer
+	if !serverEnded {
+		serverEnded = c.shelf.currentTransactionLifecyclePhase() == serverEndedPendingLocalPhase
+	}
+	if serverEnded {
+		common.Odl.Fine("Transaction ending operation failed, but the server already ended the transaction; connection remains valid")
+		// Clear any stale invalidation recorded for a previous uncertain end.
+		c._transactionEndInvalid = false
+		return false
+	}
+
+	common.Odl.Warn("Transaction ending operation failed with an unknown server outcome; invalidating connection",
+		"transactionPhase", c.shelf.currentTransactionLifecyclePhase())
+	c._transactionEndInvalid = true
+	c._isValid = false
+	return true
+}
+
 // addRollbackEndRequestCallback registers a request-end callback that rolls back
-// an active transaction before the connection is returned to the pool. If the
-// rollback fails and the transaction remains active, it marks the connection invalid.
+// an active transaction before the connection is returned to the pool. The
+// callback uses the same shared transaction-state judgment and failure
+// invalidation as Commit and Rollback, so a failed cleanup rollback is never
+// silently ignored.
 func addRollbackEndRequestCallback(callbacks *requestCallbacks, conn *connection) {
 	callbacks.appendRequestEndCallback(&requestBoundaryCallback{
 		description: "ROLLBACK active transaction",
 		function: func(ctx context.Context) error {
-			// check for ongoing transaction and rollback
+			conn._transactionMutex.Lock()
+			defer conn._transactionMutex.Unlock()
+
+			// Only a transaction that the server still holds active, or whose
+			// ending outcome is unknown, requires a cleanup rollback. A queued
+			// but unflushed start and a server-ended transaction are excluded
+			// through the same shared classification used by every entry point.
 			transaction := conn.shelf.getTransaction()
-			if transaction != nil && transaction.currentTransactionState() != transactionEndedServer {
-				ctx, cancel := context.WithTimeout(common.BackgroundContext, _isValidTimeout)
-				defer cancel()
-				if err := conn.rollbackActiveTransaction(ctx); err != nil {
-					common.Odl.Warn("Rollback of active transaction during reset has failed", "error", err)
-					// only invalidate the connection if the transaction is not closed after the call
-					// independent on whether there was an error.
-					if transaction.currentTransactionState() != transactionEndedServer {
-						conn._isValid = false
-					}
+			if transaction == nil {
+				return nil
+			}
+			switch conn.shelf.currentTransactionLifecyclePhase() {
+			case startPendingPhase:
+				// The start never left the outgoing queue, so no server
+				// transaction exists to roll back; simply drop the registration.
+				common.Odl.Fine("Discarding a transaction whose start was never sent")
+				conn.shelf.unregisterTransaction()
+				return nil
+			case serverEndedPendingLocalPhase, noTransactionPhase:
+				return nil
+			}
+
+			ctx, cancel := context.WithTimeout(ctx, _isValidTimeout)
+			defer cancel()
+			if err := conn.rollbackActiveTransaction(ctx); err != nil {
+				common.Odl.Warn("Rollback of active transaction during reset has failed", "error", err)
+				// The shared failure decision invalidates the connection unless
+				// the server already ended the transaction. Returning
+				// ErrBadConn makes the pool discard it rather than silently
+				// reusing a connection with an uncertain transaction state.
+				if conn.handleTransactionEndFailure(transaction) {
+					return driver.ErrBadConn
 				}
 			}
 			return nil
@@ -264,7 +337,8 @@ func addRollbackEndRequestCallback(callbacks *requestCallbacks, conn *connection
 }
 
 // rollbackActiveTransaction rolls back the transaction reported as active by
-// the server before the connection is returned to the pool.
+// the server before the connection is returned to the pool. It must be invoked
+// while holding the connection's transaction mutex.
 //
 // Parameters:
 //   - ctx: Context used for the rollback operation.
@@ -273,10 +347,11 @@ func addRollbackEndRequestCallback(callbacks *requestCallbacks, conn *connection
 //   - error: Error if the rollback message cannot be sent or completed.
 func (c *connection) rollbackActiveTransaction(ctx context.Context) error {
 	transaction := c.shelf.getTransaction()
-	if transaction != nil {
-		if err := c.runTransactionEndingOperation(ctx, otxenAbort, transaction); err != nil {
-			return err
-		}
+	if transaction == nil {
+		return nil
 	}
-	return nil
+	abort := func(abortCtx context.Context) error {
+		return c.runTransactionEndingOperation(abortCtx, otxenAbort, transaction)
+	}
+	return c.endTransactionLocked(transaction, ctx, abort)
 }

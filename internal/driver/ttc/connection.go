@@ -48,6 +48,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"reflect"
 
@@ -78,6 +79,16 @@ type connection struct {
 	// failure) or when then connectionShouldBeDropped flag is received on an STA
 	// or OER message (TODO).
 	_isValid bool
+	// _transactionMutex serializes the transaction lifecycle (BeginTx, Commit,
+	// Rollback and the request-end rollback) so that two goroutines can never
+	// register or end the same connection's transaction concurrently. Database
+	// operations on a single connection are not otherwise concurrent.
+	_transactionMutex sync.Mutex
+	// _transactionEndInvalid records that the connection was invalidated because
+	// a transaction-ending operation failed and the server outcome was unknown.
+	// It allows a later server acknowledgment that the transaction actually
+	// ended to make the connection reusable again.
+	_transactionEndInvalid bool
 }
 
 // newConnection constructs a new Oracle connection wrapping negotiated state.
@@ -301,6 +312,15 @@ func (c *connection) _handleEndOfCallStatus(msg driverCommon.Message[driverCommo
 	case inactive:
 		common.Odl.Finest("There is no active transaction")
 		if currentTransaction != nil {
+			// The server reports no active transaction. If the connection was
+			// only invalidated because the outcome of an ending operation was
+			// unknown, the server confirmation that the transaction ended means
+			// the connection can be made reusable again.
+			if c._transactionEndInvalid {
+				common.Odl.Fine("Server confirmed the transaction ended; restoring connection validity")
+				c._transactionEndInvalid = false
+				c._isValid = true
+			}
 			common.Odl.Fine("Transaction ended on server")
 			// The server no longer has a standard transaction that was
 			// registered locally.

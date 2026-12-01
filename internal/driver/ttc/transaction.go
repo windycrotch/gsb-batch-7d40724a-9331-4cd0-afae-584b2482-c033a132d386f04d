@@ -56,6 +56,13 @@ type oracleTx interface {
 	transactionState(transactionState) transactionState
 	// currentTransactionState returns the current lifecycle state.
 	currentTransactionState() transactionState
+	// startMessageFlushed reports whether the deferred OTXSE start message has
+	// left the outgoing queue. A false value means the start has only been
+	// queued and the server may not have seen it yet.
+	startMessageFlushed() bool
+	// markStartMessageFlushed records that the OTXSE start message has been
+	// sent on the wire.
+	markStartMessageFlushed()
 	// endTransaction records that the server has ended the transaction and
 	// applies any transaction-specific local cleanup.
 	endTransaction()
@@ -89,6 +96,11 @@ type transaction struct {
 	_transactionContext context.Context
 	// _transactionState is the local lifecycle state and server acknowledgment.
 	_transactionState transactionState
+	// _startMessageFlushed records whether the deferred OTXSE start piggyback
+	// has been flushed from the outgoing queue. The start is queued by BeginTx
+	// and only sent on a later round-trip, so this flag distinguishes a start
+	// that never reached the server from one that is in flight or acknowledged.
+	_startMessageFlushed bool
 }
 
 // newTransaction creates a new transaction with the given connection and context.
@@ -140,6 +152,17 @@ func (t *transaction) currentTransactionState() transactionState {
 	return t._transactionState
 }
 
+// startMessageFlushed reports whether the deferred OTXSE start has been sent.
+func (t *transaction) startMessageFlushed() bool {
+	return t._startMessageFlushed
+}
+
+// markStartMessageFlushed records that the OTXSE start message has left the
+// outgoing queue and is therefore in flight toward the server.
+func (t *transaction) markStartMessageFlushed() {
+	t._startMessageFlushed = true
+}
+
 // endTransaction records the server-confirmed end of a standard transaction.
 func (t *transaction) endTransaction() {
 	t.transactionState(transactionEndedServer)
@@ -159,21 +182,36 @@ func (t *transaction) Commit() error {
 // commitTransaction commits the current transaction and updates local state
 // from the server response.
 func commitTransaction(t oracleTx) error {
+	conn := t.underlyingConnection()
+	conn._transactionMutex.Lock()
+	defer conn._transactionMutex.Unlock()
+	return conn.commitTransactionLocked(t)
+}
+
+// commitTransactionLocked contains the commit logic for a transaction. The
+// caller must hold the connection's transaction mutex.
+func (c *connection) commitTransactionLocked(t oracleTx) error {
 	common.Odl.Fine("Transaction commit")
 
 	// get the current transaction, its context and execute commit
-	currentTransaction := t.underlyingConnection().shelf.getTransaction()
+	currentTransaction := c.shelf.getTransaction()
 	ctx := t.transactionContext()
+
 	previousState := t.transactionState(transactionEndedClient)
-	readFuncError := t.underlyingConnection().runTransactionEndingOperation(ctx, otxenCommit, currentTransaction)
+	readFuncError := c.runTransactionEndingOperation(ctx, otxenCommit, currentTransaction)
 
 	// check for errors during the commit round-trip
 	if readFuncError != nil {
-		if t.currentTransactionState() != transactionEndedServer {
-			common.Odl.Fine("An error occurred during transaction commit, changing transaction state back to previous state", "transaction state", previousState)
+		// The shared failure decision is the only place that decides connection
+		// validity. If the server already ended the transaction the connection
+		// stays reusable; otherwise it is invalidated so it cannot be returned to
+		// the pool with an unknown server-side transaction state.
+		if c.handleTransactionEndFailure(t) {
+			common.Odl.Fine("An error occurred during transaction commit and the server outcome is unknown, changing transaction state back",
+				"previous state", previousState)
 			t.transactionState(previousState)
 		}
-		return t.underlyingConnection().shelf.LocalizeError(common.NewOracleError(oracleErrors.ErrorInTransaction, readFuncError, "Commit"))
+		return c.shelf.LocalizeError(common.NewOracleError(oracleErrors.ErrorInTransaction, readFuncError, "Commit"))
 	}
 
 	return nil
@@ -198,17 +236,29 @@ func (t *transaction) rollback(ctx context.Context) error {
 // endTransaction runs a transaction-ending operation and reconciles local
 // state with the server response.
 func endTransaction(t oracleTx, ctx context.Context, transactionEndingFunc func(context.Context) error) error {
+	conn := t.underlyingConnection()
+	conn._transactionMutex.Lock()
+	defer conn._transactionMutex.Unlock()
+	return conn.endTransactionLocked(t, ctx, transactionEndingFunc)
+}
+
+// endTransactionLocked contains the rollback/end logic for a transaction. The
+// caller must hold the connection's transaction mutex.
+func (c *connection) endTransactionLocked(t oracleTx, ctx context.Context, transactionEndingFunc func(context.Context) error) error {
 	// get the current transaction and execute rollback
 	previousState := t.transactionState(transactionEndedClient)
 	runFuncErr := transactionEndingFunc(ctx)
 
 	// check for errors during the rollback round-trip
 	if runFuncErr != nil {
-		if t.currentTransactionState() != transactionEndedServer {
-			common.Odl.Fine("An error occurred during transaction commit, changing transaction state back to previous state", "transaction state", previousState)
+		// Apply the same shared failure decision as Commit: invalidate the
+		// connection unless the server has already acknowledged the end.
+		if c.handleTransactionEndFailure(t) {
+			common.Odl.Fine("An error occurred during transaction end and the server outcome is unknown, changing transaction state back",
+				"previous state", previousState)
 			t.transactionState(previousState)
 		}
-		return t.underlyingConnection().shelf.LocalizeError(common.NewOracleError(oracleErrors.ErrorInTransaction, runFuncErr, "Rollback"))
+		return c.shelf.LocalizeError(common.NewOracleError(oracleErrors.ErrorInTransaction, runFuncErr, "Rollback"))
 	}
 
 	return nil
