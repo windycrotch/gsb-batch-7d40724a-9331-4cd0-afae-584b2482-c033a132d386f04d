@@ -226,6 +226,16 @@ func MetricsErrorCallback(reg metrics.Registry) ErrorCallback {
 			http.Error(w, "No capacity available to processes this event", http.StatusServiceUnavailable)
 			return
 		}
+		if errors.Is(err, ErrSchedulerShuttingDown) {
+			logger.Warn().Msg("Rejecting webhook event because the scheduler is shutting down")
+			http.Error(w, "Service is shutting down and no longer accepting events", http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, ErrDuplicateDelivery) {
+			logger.Warn().Msg("Rejecting duplicate webhook event while the original delivery is still in progress")
+			http.Error(w, "Delivery is already being processed", http.StatusConflict)
+			return
+		}
 
 		logger.Error().Err(err).Msg("Unexpected error handling webhook")
 		errorCounter(reg, r.Header.Get("X-Github-Event")).Inc(1)

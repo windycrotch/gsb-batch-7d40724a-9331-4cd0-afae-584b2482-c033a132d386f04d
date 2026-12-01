@@ -24,7 +24,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 )
@@ -188,6 +192,233 @@ func TestSetAndGetResponder(t *testing.T) {
 
 		ctx := context.Background()
 		SetResponder(ctx, func(w http.ResponseWriter, r *http.Request) {})
+	})
+}
+
+// blockingHandler holds every Handle call until Release is called, counting
+// calls and recording delivery IDs. Block and Release may be reused.
+type blockingHandler struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	blocked bool
+	calls   int
+	ids     []string
+	err     error
+}
+
+func (h *blockingHandler) Handles() []string { return []string{"pull_request"} }
+
+func (h *blockingHandler) Handle(ctx context.Context, eventType, deliveryID string, payload []byte) error {
+	h.mu.Lock()
+	h.calls++
+	h.ids = append(h.ids, deliveryID)
+	blocked := h.blocked
+	h.mu.Unlock()
+
+	if blocked {
+		h.mu.Lock()
+		for h.blocked {
+			h.cond.Wait()
+		}
+		h.mu.Unlock()
+	}
+	return h.err
+}
+
+// Block makes every subsequent Handle call wait until Release is called.
+func (h *blockingHandler) Block() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cond == nil {
+		h.cond = sync.NewCond(&h.mu)
+	}
+	h.blocked = true
+}
+
+// Release unblocks waiting Handle calls.
+func (h *blockingHandler) Release() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cond == nil {
+		h.cond = sync.NewCond(&h.mu)
+	}
+	h.blocked = false
+	h.cond.Broadcast()
+}
+
+func (h *blockingHandler) CallCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls
+}
+
+func TestEventDispatcherSchedulerResponses(t *testing.T) {
+	const timeout = 5 * time.Second
+
+	t.Run("syncModePreservesStatusCodes", func(t *testing.T) {
+		// Synchronous semantics must be unchanged: handler errors -> 500,
+		// unregistered events -> 202, ping -> 200.
+		h := TestEventHandler{
+			Types: []string{"pull_request"},
+			Fn: func(ctx context.Context, eventType, deliveryID string, payload []byte) error {
+				return errors.New("handler failure")
+			},
+		}
+		d := NewEventDispatcher([]EventHandler{&h}, testHookSecret)
+
+		res := httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "sync-err", true))
+		if res.Code != http.StatusInternalServerError {
+			t.Errorf("sync handler error: expected 500, got %d", res.Code)
+		}
+
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("issue_comment", "sync-unhandled", true))
+		if res.Code != http.StatusAccepted {
+			t.Errorf("unregistered event: expected 202, got %d", res.Code)
+		}
+
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("ping", "sync-ping", true))
+		if res.Code != http.StatusOK {
+			t.Errorf("ping: expected 200, got %d", res.Code)
+		}
+	})
+
+	t.Run("asyncHandlerErrorDoesNotChangeResponse", func(t *testing.T) {
+		var errorCount atomic.Int32
+		h := &blockingHandler{
+			err: errors.New("async boom"),
+		}
+		scheduler := QueueAsyncScheduler(4, 2, WithAsyncErrorCallback(func(ctx context.Context, d Dispatch, err error) {
+			errorCount.Add(1)
+		}))
+		d := NewEventDispatcher([]EventHandler{h}, testHookSecret, WithScheduler(scheduler))
+
+		res := httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "async-err", true))
+		// The response is sent after scheduling, before the handler runs.
+		if res.Code != http.StatusOK {
+			t.Fatalf("expected 200 regardless of handler error, got %d", res.Code)
+		}
+
+		waitUntil(t, timeout, func() bool { return errorCount.Load() == 1 },
+			"handler error was not reported through the error callback")
+	})
+
+	t.Run("capacityRejectionReturns503AndNeverExecutes", func(t *testing.T) {
+		h := &blockingHandler{}
+		h.Block()
+		scheduler := QueueAsyncScheduler(1, 1)
+		d := NewEventDispatcher([]EventHandler{h}, testHookSecret, WithScheduler(scheduler))
+
+		// Occupy the single worker, then fill the buffered slot, before
+		// expecting a capacity rejection.
+		res := httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "cap-1", true))
+		if res.Code != http.StatusOK {
+			t.Fatalf("first request: expected 200, got %d", res.Code)
+		}
+		waitUntil(t, timeout, func() bool { return h.CallCount() == 1 }, "first delivery did not start")
+
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "cap-queued", true))
+		if res.Code != http.StatusOK {
+			t.Fatalf("queued request: expected 200, got %d", res.Code)
+		}
+
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "cap-rejected", true))
+		if res.Code != http.StatusServiceUnavailable {
+			t.Fatalf("saturated queue: expected 503, got %d", res.Code)
+		}
+
+		h.Release()
+		waitUntil(t, timeout, func() bool { return h.CallCount() == 2 },
+			"accepted deliveries did not finish")
+		if h.CallCount() != 2 {
+			t.Fatalf("rejected delivery must not execute, got %d calls", h.CallCount())
+		}
+	})
+
+	t.Run("duplicateDeliveryReturns409AndDoesNotRunConcurrently", func(t *testing.T) {
+		var rec lifecycleRecorder
+		h := &blockingHandler{}
+		h.Block()
+		scheduler := QueueAsyncScheduler(8, 2, WithLifecycleCallback(rec.callback())).(*queueScheduler)
+		d := NewEventDispatcher([]EventHandler{h}, testHookSecret, WithScheduler(scheduler))
+
+		res := httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "same-delivery", true))
+		if res.Code != http.StatusOK {
+			t.Fatalf("first delivery: expected 200, got %d", res.Code)
+		}
+		waitUntil(t, timeout, func() bool { return h.CallCount() == 1 }, "first delivery did not start")
+
+		// The same delivery ID arriving while the first execution is in flight.
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "same-delivery", true))
+		if res.Code != http.StatusConflict {
+			t.Fatalf("duplicate in flight: expected 409, got %d", res.Code)
+		}
+		if h.CallCount() != 1 {
+			t.Fatalf("duplicate delivery ran concurrently: %d calls", h.CallCount())
+		}
+
+		h.Release()
+		// Wait until the delivery ID is fully released before redelivering.
+		waitUntilIdle(t, timeout, &scheduler.scheduler)
+
+		// After completion, a redelivery with the same ID runs as a new event.
+		h.Block()
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "same-delivery", true))
+		if res.Code != http.StatusOK {
+			t.Fatalf("redelivery after completion: expected 200, got %d", res.Code)
+		}
+		waitUntil(t, timeout, func() bool { return h.CallCount() == 2 }, "redelivery did not execute")
+		h.Release()
+	})
+
+	t.Run("shutdownReturns503DistinctFromCapacityAndMarksNotExecuted", func(t *testing.T) {
+		var rec lifecycleRecorder
+		h := &blockingHandler{}
+		h.Block()
+		scheduler := QueueAsyncScheduler(8, 1, WithLifecycleCallback(rec.callback())).(*queueScheduler)
+		d := NewEventDispatcher([]EventHandler{h}, testHookSecret, WithScheduler(scheduler))
+
+		// Fill the worker and the queue with accepted deliveries.
+		res := httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "queued-1", true))
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "queued-2", true))
+		waitUntil(t, timeout, func() bool { return h.CallCount() == 1 }, "first delivery did not start")
+
+		// Shut down with an already-expired context so queued work cannot start.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		scheduler.Shutdown(ctx)
+
+		// A request during shutdown must be reported as a shutdown condition,
+		// not ordinary capacity pressure.
+		res = httptest.NewRecorder()
+		d.ServeHTTP(res, newHookRequest("pull_request", "during-shutdown", true))
+		if res.Code != http.StatusServiceUnavailable {
+			t.Fatalf("shutdown request: expected 503, got %d", res.Code)
+		}
+		if body := res.Body.String(); !strings.Contains(body, "shutting down") {
+			t.Fatalf("expected shutdown-specific body, got %q", body)
+		}
+
+		// The still-queued delivery must be explicitly marked not executed.
+		waitUntil(t, timeout, func() bool { return rec.count(LifecycleNotExecuted) >= 1 },
+			"queued delivery was not marked as not executed")
+		if h.CallCount() != 1 {
+			t.Fatalf("only the in-flight delivery may run, got %d calls", h.CallCount())
+		}
+
+		// Release the blocked in-flight handler so its goroutine can finish.
+		h.Release()
 	})
 }
 
