@@ -218,15 +218,16 @@ func (s *LookingGlassService) GetRouters(ctx context.Context, req *pb.GetRouters
 	}
 	ret = make([]*pb.Router, 0, end-start)
 	for k, v := range s.rts[start:end] {
+		healthSnap := v.HealthSnapshot()
 		ret = append(ret, &pb.Router{
 			Name:     v.Config.Name,
 			Location: v.Config.Location,
 			Id:       int64(start) + int64(k) + 1,
 			Health: &pb.RouterHealth{
-				Healthy: v.HealthCheck.Healthy,
+				Healthy: healthSnap.Healthy,
 				Timestamp: &timestamppb.Timestamp{
-					Seconds: v.HealthCheck.Checked.Unix(),
-					Nanos:   int32(v.HealthCheck.Checked.Nanosecond()),
+					Seconds: healthSnap.Checked.Unix(),
+					Nanos:   int32(healthSnap.Checked.Nanosecond()),
 				},
 			},
 			BmpActive: bmp.IsBMPActive(ctx, rpcCacheClient, v.Config.Name),

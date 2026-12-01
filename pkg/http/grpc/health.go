@@ -4,96 +4,133 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/AS203038/looking-glass/pkg/health"
+	"github.com/AS203038/looking-glass/pkg/utils"
 	"github.com/redis/go-redis/v9"
 )
 
-// healthLeaseTTL is the lifetime of a per-router probe-lease key.
-const healthLeaseTTL = 70 * time.Second
+// Timing knobs for coordinated probing. The lease comfortably outlasts the
+// one-minute sweep interval and is renewed continuously, so a healthy
+// holder keeps stable ownership; a crashed holder is taken over within one
+// TTL. The freshness window (two sweeps) keeps stale published verdicts
+// from being applied while still covering normal sweep jitter.
+const (
+	healthLeaseTTL  = 70 * time.Second
+	healthStateTTL  = 5 * time.Minute
+	healthFreshness = 2 * time.Minute
+)
 
-// healthStateTTL is the lifetime of a published per-router probe-outcome key.
-const healthStateTTL = 5 * time.Minute
-
-// healthRedis is the optional shared coordination store; nil disables coordination.
+// healthRedis is the optional shared coordination store; nil disables
+// coordination and every replica probes every router itself.
 var healthRedis *redis.Client
 
+// healthCoordinator drives the background probe loop once [Mux] starts.
+var healthCoordinator *health.Coordinator
+
 // nodeID identifies this process to peers via the coordination store.
-var nodeID = func() string {
+var nodeID = newNodeID()
+
+// healthInterval is the sweep period, mirrored from the old package knob so
+// tests can shorten the loop.
+var healthInterval = time.Minute
+
+// newNodeID builds a hostname-suffixed random identifier unique per process.
+func newNodeID() string {
 	host, _ := os.Hostname()
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	return fmt.Sprintf("%s-%s", host, hex.EncodeToString(rnd[:]))
-}()
-
-// healthState is the JSON shape stored under [healthStateKey].
-type healthState struct {
-	Healthy bool      `json:"healthy"`
-	Checked time.Time `json:"checked"`
-	Source  string    `json:"source"`
 }
 
 // SetRedis registers c as the shared coordination store for the
-// background health-check loop. A nil c disables coordination. Must
-// be called before [Mux].
+// background health-check loop. A nil c disables coordination. Must be
+// called before [Mux].
 func SetRedis(c *redis.Client) {
 	healthRedis = c
 }
 
-// healthLeaseKey returns the Redis key reserving the next probe slot for router.
-func healthLeaseKey(router string) string {
-	return "lg:health:lease:" + router
+// coordinatorDeps carries the injectable dependencies of one coordinator so
+// tests can run several fully isolated replicas in one process without
+// clobbering package-level Redis clients, probe seams, or node ids.
+type coordinatorDeps struct {
+	rdb       *redis.Client
+	nodeID    string
+	probe     func(ctx context.Context, r *utils.RouterInstance) bool
+	bmpActive func(routerName string) bool
+	interval  time.Duration
 }
 
-// healthStateKey returns the Redis key storing the last probe outcome for router.
-func healthStateKey(router string) string {
-	return "lg:health:state:" + router
+// buildCoordinator wires the health coordinator over rts using the
+// currently-registered package defaults.
+func buildCoordinator(rts utils.RouterMap) *health.Coordinator {
+	return buildCoordinatorWithDeps(rts, coordinatorDeps{
+		rdb:       healthRedis,
+		nodeID:    nodeID,
+		probe:     probeRouter,
+		bmpActive: bmpActive,
+		interval:  healthInterval,
+	})
 }
 
-// tryAcquireHealthLease attempts to claim the probe slot for router.
-// Returns (true, nil) when this replica holds the lease for the next
-// [healthLeaseTTL]; (false, nil) when another replica holds it or
-// coordination is disabled; (false, err) on Redis failure.
-func tryAcquireHealthLease(ctx context.Context, router string) (bool, error) {
-	if healthRedis == nil {
-		return false, nil
+// buildCoordinatorWithDeps constructs an isolated coordinator. Nil probe or
+// bmpActive functions fall back to the production implementations.
+func buildCoordinatorWithDeps(rts utils.RouterMap, deps coordinatorDeps) *health.Coordinator {
+	if deps.nodeID == "" {
+		deps.nodeID = nodeID
 	}
-	return healthRedis.SetNX(ctx, healthLeaseKey(router), nodeID, healthLeaseTTL).Result()
-}
+	if deps.interval <= 0 {
+		deps.interval = healthInterval
+	}
+	probeFn := deps.probe
+	if probeFn == nil {
+		probeFn = probeRouter
+	}
+	bmpFn := deps.bmpActive
+	if bmpFn == nil {
+		bmpFn = bmpActive
+	}
 
-// readHealthState returns the most recent probe outcome for router.
-// The bool is false when no outcome has been published or when
-// coordination is disabled.
-func readHealthState(ctx context.Context, router string) (healthState, bool, error) {
-	var s healthState
-	if healthRedis == nil {
-		return s, false, nil
-	}
-	raw, err := healthRedis.Get(ctx, healthStateKey(router)).Result()
-	if err == redis.Nil {
-		return s, false, nil
-	}
-	if err != nil {
-		return s, false, err
-	}
-	if err := json.Unmarshal([]byte(raw), &s); err != nil {
-		return s, false, err
-	}
-	return s, true, nil
-}
+	store := health.NewStore(deps.rdb,
+		health.WithLeaseTTL(healthLeaseTTL),
+		health.WithStateTTL(healthStateTTL))
 
-// writeHealthState publishes the probe outcome for router. A nil
-// [healthRedis] is a no-op.
-func writeHealthState(ctx context.Context, router string, s healthState) error {
-	if healthRedis == nil {
-		return nil
+	list := func() []string {
+		names := make([]string, 0, len(rts))
+		for _, r := range rts {
+			names = append(names, r.Config.Name)
+		}
+		return names
 	}
-	buf, err := json.Marshal(s)
-	if err != nil {
-		return err
+
+	probe := func(ctx context.Context, name string) (bool, error) {
+		r, ok := rts.Get(name)
+		if !ok {
+			return false, errRouterMissing
+		}
+		return probeWithSeams(ctx, r, probeFn, bmpFn, deps.rdb), nil
 	}
-	return healthRedis.Set(ctx, healthStateKey(router), buf, healthStateTTL).Err()
+
+	coord := health.NewCoordinator(store, deps.nodeID, list, probe,
+		health.WithInterval(deps.interval),
+		health.WithFreshness(healthFreshness),
+		health.WithConcurrency(health.DefaultConcurrency))
+
+	// Mirror every adopted snapshot into the per-router HealthCheck record
+	// that GetRouters serves, and flip the gRPC per-router status when the
+	// healthy bit changes. Both callbacks fire only for outcomes that were
+	// actually adopted, so a failed publish can never desynchronise them.
+	coord.OnApply(func(routerName string, snap health.Snapshot) {
+		if r, ok := rts.Get(routerName); ok {
+			r.SetHealth(snap.Healthy, snap.Checked)
+		}
+	})
+	coord.OnHealthyChange(func(routerName string, snap health.Snapshot) {
+		setRouterHealthStatus(routerName, snap.Healthy)
+	})
+
+	return coord
 }

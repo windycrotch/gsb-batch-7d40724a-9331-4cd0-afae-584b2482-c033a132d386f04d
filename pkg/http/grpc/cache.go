@@ -57,11 +57,18 @@ func rpcCacheGet(ctx context.Context, key string, dst proto.Message) bool {
 			slog.Any("err", err))
 		return false
 	}
+	// Reset before unmarshalling so a reused destination wrapper does not
+	// retain fields from a previous value that are absent from the cached
+	// entry (proto.Unmarshal merges rather than replacing).
+	proto.Reset(dst)
 	if err := proto.Unmarshal(raw, dst); err != nil {
 		rpcCacheLog.Debug("cache entry unmarshal failed",
 			slog.String("key", key),
 			slog.Any("err", err))
 		return false
+	}
+	if l, ok := dst.(interface{ Load() }); ok {
+		l.Load()
 	}
 	rpcCacheLog.Debug("cache hit",
 		slog.String("key", key),

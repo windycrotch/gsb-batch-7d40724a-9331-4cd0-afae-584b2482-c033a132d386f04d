@@ -517,7 +517,7 @@ func netconfCommand(dl *netconfDeadlines, sess *netconf.Session, router *RouterC
 // are returned as the coarse [errs] sentinels. When ctx ends, the connection
 // closes and the request ends with [errs.ExecCanceled] or [errs.ExecTimeout].
 func NetconfExec(ctx context.Context, router *RouterConfig, spec *NetconfSpec, cmd []string) ([]string, error) {
-	return withSSHClient(router, len(cmd), false, func(client *ssh.Client) ([]string, error) {
+	return withSSHClient(ctx, router, len(cmd), false, func(client *ssh.Client) ([]string, error) {
 		return netconfOnClient(ctx, client, router, spec, cmd)
 	})
 }

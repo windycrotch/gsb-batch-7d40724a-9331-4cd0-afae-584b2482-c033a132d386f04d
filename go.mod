@@ -5,7 +5,9 @@ go 1.26.4
 require (
 	connectrpc.com/connect/v2 v2.0.2
 	connectrpc.com/grpchealth/v2 v2.1.0
+	github.com/AS203038/looking-glass/protobuf v0.0.0-00010101000000-000000000000
 	github.com/KimMachineGun/automemlimit v1.0.2
+	github.com/alicebob/miniredis/v2 v2.35.0
 	github.com/getsentry/sentry-go v0.50.0
 	github.com/redis/go-redis/v9 v9.24.0
 	github.com/rs/cors v1.11.1
@@ -25,7 +27,10 @@ require (
 	github.com/kr/text v0.2.0 // indirect
 	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
+	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
+
+replace github.com/AS203038/looking-glass/protobuf => ./protobuf

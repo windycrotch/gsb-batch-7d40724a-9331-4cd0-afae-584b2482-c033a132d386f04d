@@ -13,7 +13,12 @@ webui/package
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 !config.yaml.example
-protobuf/*
+# The Go replacement module under protobuf/ is vendored in this repository
+# (the upstream generated module is not published to the proxy). Ignore buf
+# working files above, but keep the Go sources and module manifest tracked.
+!protobuf/go.mod
+!protobuf/go.sum
+!protobuf/lookingglass/
 install.yml
 .gitlab-ci.yml
 .devcontainer

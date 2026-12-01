@@ -7,15 +7,16 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/grpchealth/v2"
 	"github.com/AS203038/looking-glass/pkg/bmp"
+	"github.com/AS203038/looking-glass/pkg/health"
 	"github.com/AS203038/looking-glass/pkg/logging"
 	"github.com/AS203038/looking-glass/pkg/utils"
 	"github.com/AS203038/looking-glass/protobuf/lookingglass/v0/lookingglassconnect"
+	"github.com/redis/go-redis/v9"
 )
 
 // Health is the process-wide [grpchealth.Checker].
@@ -26,20 +27,46 @@ var Health = grpchealth.NewStaticChecker(lookingglassconnect.LookingGlassService
 // orders of magnitude above any legitimate payload.
 const maxRequestBytes = 1 << 20
 
-var healthcheckInterval = time.Minute
+// errRouterMissing is returned when a probe targets a catalogue name that
+// vanished between sweeps (the catalogue is normally immutable).
+var errRouterMissing = errors.New("router missing from catalogue")
+
+// probeOverride, when non-nil, substitutes the local probe verdict for a
+// router. It exists for tests that exercise the coordination loop without
+// real SSH/NETCONF transports; production wiring leaves it nil.
+var probeOverride func(ctx context.Context, r *utils.RouterInstance) (bool, error)
+
+// bmpActiveOverride, when non-nil, replaces the Redis-backed BMP activity
+// lookup. Tests use it to drive the BMP-overrides-SSH-failure rule without
+// a BMP telemetry fixture.
+var bmpActiveOverride func(routerName string) bool
 
 // Mux mounts the LookingGlassService and the gRPC health endpoint onto
-// mux, marks the service as Serving, and launches the [healthcheck] loop.
-// The returned channel is closed when the loop returns after ctx is cancelled.
+// mux, marks the service as Serving, and launches the coordinated
+// health-check loop. The returned channel is closed when the loop returns
+// after ctx is cancelled and every in-flight probe has stopped.
 func Mux(ctx context.Context, mux *http.ServeMux, rts utils.RouterMap) <-chan struct{} {
+	healthCoordinator = buildCoordinator(rts)
+	return runMux(ctx, mux, rts, healthCoordinator)
+}
+
+// MuxWithCoordinator mounts the service using a caller-supplied coordinator.
+// It lets tests run several isolated replicas (own node id, Redis client,
+// and probe seam) against one shared Redis in a single process.
+func MuxWithCoordinator(ctx context.Context, mux *http.ServeMux, rts utils.RouterMap, coord *health.Coordinator) <-chan struct{} {
+	return runMux(ctx, mux, rts, coord)
+}
+
+func runMux(ctx context.Context, mux *http.ServeMux, rts utils.RouterMap, coord *health.Coordinator) <-chan struct{} {
 	server := newServer(NewLookingGlassService(ctx, rts))
 	grpchealth.Register(server, Health)
 	connecthttp.Mount(mux, server, connecthttp.WithReadMaxBytes(maxRequestBytes))
 	Health.SetStatus(lookingglassconnect.LookingGlassServiceName, grpchealth.StatusServing)
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		healthcheck(ctx, rts)
+		coord.Run(ctx)
 	}()
 	return done
 }
@@ -51,146 +78,105 @@ func newServer(svc lookingglassconnect.LookingGlassServiceHandler) *connect.Serv
 	return server
 }
 
-// healthcheck runs one [probeRouterOnce] sweep per minute over rts
-// and returns when ctx is cancelled.
-func healthcheck(ctx context.Context, rts utils.RouterMap) {
+// setRouterHealthStatus flips the per-router gRPC health status. The
+// process-wide service status is managed separately in [Mux].
+func setRouterHealthStatus(routerName string, healthy bool) {
+	service := lookingglassconnect.LookingGlassServiceName + "/" + routerName
+	if healthy {
+		Health.SetStatus(service, grpchealth.StatusServing)
+		return
+	}
+	Health.SetStatus(service, grpchealth.StatusNotServing)
+}
+
+// probeRouter runs one local reachability probe against r without touching
+// r.HealthCheck. It preserves the historical override rules:
+//
+//   - With SSH credentials: probe over SSH/NETCONF. A failure is reported
+//     as healthy when BMP telemetry for the router is active.
+//   - Without SSH credentials: the verdict is derived solely from BMP
+//     activity; an inactive BMP yields an unhealthy result.
+//
+// The returned bool is the final verdict that the coordinator will publish
+// and, only once adopted, mirror into the read model.
+func probeRouter(ctx context.Context, r *utils.RouterInstance) bool {
 	log := logging.Component("health")
-	if healthRedis != nil {
-		log.Info("healthcheck coordinated via redis",
-			slog.String("node", nodeID),
-			slog.Duration("lease_ttl", healthLeaseTTL),
-			slog.Duration("state_ttl", healthStateTTL))
-	} else {
-		log.Info("healthcheck uncoordinated; every replica probes every router")
-	}
-	ticker := time.NewTicker(healthcheckInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			log.Debug("healthcheck tick", slog.Int("routers", len(rts)))
-			for _, r := range rts {
-				probeRouterOnce(ctx, log, r)
-			}
-		}
-	}
-}
 
-// probeLocal performs a single local probe on r. It returns whether the probe succeeded (is healthy) and any associated error.
-func probeLocal(ctx context.Context, r *utils.RouterInstance) (bool, error) {
-	r.HealthCheck.Checked = time.Now()
+	// Test seam: a deterministic probe verdict without a real transport.
+	if probeOverride != nil {
+		healthy, err := probeOverride(ctx, r)
+		if !healthy && bmpActive(r.Config.Name) {
+			return true
+		}
+		if err != nil {
+			return healthy
+		}
+		return healthy
+	}
+
 	if r.Config.HasSSHCredentials() {
-		probeErr := r.Healthcheck(ctx)
-		healthy := probeErr == nil
-		if !healthy && bmp.IsBMPActive(ctx, healthRedis, r.Config.Name) {
-			r.HealthCheck.Healthy = true
-			return true, nil
+		if err := r.Probe(ctx); err == nil {
+			return true
 		}
-		// r.HealthCheck.Healthy is already set by r.Healthcheck()
-		return healthy, probeErr
+		if bmpActive(r.Config.Name) {
+			log.Debug("ssh probe failed but BMP is active; marking healthy",
+				slog.String("router", r.Config.Name))
+			return true
+		}
+		return false
 	}
 
-	// No SSH credentials configured. We rely solely on BMP activity.
-	if bmp.IsBMPActive(ctx, healthRedis, r.Config.Name) {
-		r.HealthCheck.Healthy = true
-		return true, nil
-	}
-	r.HealthCheck.Healthy = false
-	return false, errors.New("no SSH credentials configured and BMP is inactive")
+	return bmpActive(r.Config.Name)
 }
 
-// probeRouterOnce runs one health sweep for r. If [healthRedis] is
-// configured the probe is gated by [tryAcquireHealthLease]: the lease
-// holder probes and publishes via [writeHealthState], everyone else
-// reads via [readHealthState]. Without [healthRedis] r is probed
-// locally. The resulting Healthy bit is applied to r's
-// [utils.HealthCheck] record and the gRPC health checker.
-func probeRouterOnce(ctx context.Context, log *slog.Logger, r *utils.RouterInstance) {
-	prev := r.HealthCheck.Healthy
+// bmpActive reports BMP telemetry activity for a router, honouring the
+// test override when installed.
+func bmpActive(routerName string) bool {
+	if bmpActiveOverride != nil {
+		return bmpActiveOverride(routerName)
+	}
+	return bmp.IsBMPActive(context.Background(), healthRedis, routerName)
+}
 
-	leased, err := tryAcquireHealthLease(ctx, r.Config.Name)
-	if err != nil {
-		log.Warn("healthcheck lease acquire failed; probing locally",
-			slog.String("router", r.Config.Name),
-			slog.Any("err", err))
+// probeWithSeams is the dependency-injected twin of [probeRouter]: it runs
+// one probe with an explicit probe function and BMP lookup (and the Redis
+// client the BMP lookup needs) so isolated test replicas do not share the
+// mutable package-level override globals.
+func probeWithSeams(
+	ctx context.Context,
+	r *utils.RouterInstance,
+	probe func(context.Context, *utils.RouterInstance) bool,
+	isBMPActive func(routerName string) bool,
+	rdb *redis.Client,
+) bool {
+	log := logging.Component("health")
+	bmp := func(routerName string) bool {
+		if isBMPActive != nil {
+			return isBMPActive(routerName)
+		}
+		return bmp.IsBMPActive(ctx, rdb, routerName)
 	}
 
-	if healthRedis == nil || leased {
-		probeStart := time.Now()
-		healthy, probeErr := probeLocal(ctx, r)
-		probeDur := time.Since(probeStart)
-		if healthy {
-			log.Debug("healthcheck probe ok",
-				slog.String("router", r.Config.Name),
-				slog.Duration("duration", probeDur))
+	if probe != nil {
+		// A custom probe represents the whole local probe; apply the same
+		// BMP-override rule on top of its verdict.
+		if healthy := probe(ctx, r); !healthy && bmp(r.Config.Name) {
+			return true
 		} else {
-			log.Debug("healthcheck probe failed",
-				slog.String("router", r.Config.Name),
-				slog.Duration("duration", probeDur),
-				slog.Any("err", probeErr))
+			return healthy
 		}
-		if werr := writeHealthState(ctx, r.Config.Name, healthState{
-			Healthy: healthy,
-			Checked: time.Now(),
-			Source:  nodeID,
-		}); werr != nil {
-			log.Warn("healthcheck state publish failed",
-				slog.String("router", r.Config.Name),
-				slog.Any("err", werr))
-		}
-		applyHealthTransition(log, r, prev, healthy, probeErr, "local")
-		return
 	}
 
-	state, ok, err := readHealthState(ctx, r.Config.Name)
-	if err != nil {
-		log.Warn("healthcheck state read failed; probing locally",
-			slog.String("router", r.Config.Name),
-			slog.Any("err", err))
-		probeStart := time.Now()
-		healthy, probeErr := probeLocal(ctx, r)
-		probeDur := time.Since(probeStart)
-		log.Debug("healthcheck fallback probe complete",
-			slog.String("router", r.Config.Name),
-			slog.Duration("duration", probeDur),
-			slog.Bool("healthy", healthy))
-		applyHealthTransition(log, r, prev, healthy, probeErr, "fallback")
-		return
+	if r.Config.HasSSHCredentials() {
+		if err := r.Probe(ctx); err == nil {
+			return true
+		}
+		if bmp(r.Config.Name) {
+			log.Debug("ssh probe failed but BMP is active; marking healthy",
+				slog.String("router", r.Config.Name))
+			return true
+		}
+		return false
 	}
-	if !ok {
-		log.Debug("healthcheck state not yet published; skipping",
-			slog.String("router", r.Config.Name))
-		return
-	}
-	log.Debug("healthcheck adopted peer state",
-		slog.String("router", r.Config.Name),
-		slog.String("peer", state.Source),
-		slog.Bool("healthy", state.Healthy),
-		slog.Time("checked", state.Checked))
-	r.HealthCheck.Healthy = state.Healthy
-	r.HealthCheck.Checked = state.Checked
-	applyHealthTransition(log, r, prev, state.Healthy, nil, "peer:"+state.Source)
-}
-
-// applyHealthTransition flips the gRPC health status for r when its
-// healthy bit changed between prev and now, emitting source and err
-// as context on the transition log line.
-func applyHealthTransition(log *slog.Logger, r *utils.RouterInstance, prev, now bool, err error, source string) {
-	if prev == now {
-		return
-	}
-	if now {
-		Health.SetStatus(lookingglassconnect.LookingGlassServiceName+"/"+r.Config.Name, grpchealth.StatusServing)
-		log.Info("router healthy",
-			slog.String("router", r.Config.Name),
-			slog.String("source", source))
-		return
-	}
-	Health.SetStatus(lookingglassconnect.LookingGlassServiceName+"/"+r.Config.Name, grpchealth.StatusNotServing)
-	log.Warn("router unhealthy",
-		slog.String("router", r.Config.Name),
-		slog.String("source", source),
-		slog.Any("err", err))
+	return bmp(r.Config.Name)
 }

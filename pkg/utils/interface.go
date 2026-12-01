@@ -2,6 +2,7 @@ package utils
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -40,8 +41,13 @@ type RouterInstance struct {
 	Router Router
 	// Config holds the connection parameters for this device.
 	Config *RouterConfig
-	// HealthCheck stores the latest reachability state.
+	// HealthCheck stores the latest reachability state. All access must go
+	// through [RouterInstance.SetHealth] / [RouterInstance.HealthSnapshot]
+	// (or hold healthMu) because the background sweep writes it while RPC
+	// handlers read it concurrently.
 	HealthCheck *HealthCheck
+
+	healthMu sync.RWMutex
 }
 
 // HealthCheck records the outcome of the most recent reachability probe.
@@ -50,6 +56,24 @@ type HealthCheck struct {
 	Checked time.Time
 	// Healthy reports whether the last probe completed without an SSH error.
 	Healthy bool
+}
+
+// SetHealth atomically replaces the adopted reachability state. It is the
+// only writer the coordinated health loop uses once a probe outcome is
+// adopted, so an unpublished/failed probe can never desynchronise it.
+func (rt *RouterInstance) SetHealth(healthy bool, checked time.Time) {
+	rt.healthMu.Lock()
+	defer rt.healthMu.Unlock()
+	rt.HealthCheck.Healthy = healthy
+	rt.HealthCheck.Checked = checked
+}
+
+// HealthSnapshot returns a copy of the current reachability state safe to
+// read without holding a lock.
+func (rt *RouterInstance) HealthSnapshot() HealthCheck {
+	rt.healthMu.RLock()
+	defer rt.healthMu.RUnlock()
+	return *rt.HealthCheck
 }
 
 // exec runs cmd over the transport of the router's template: NETCONF when
@@ -68,12 +92,18 @@ func (rt *RouterInstance) exec(ctx context.Context, cmd []string) ([]string, err
 // router it also opens and closes a NETCONF session.
 func (rt *RouterInstance) Healthcheck(ctx context.Context) error {
 	_, err := rt.exec(ctx, []string{})
-	rt.HealthCheck.Checked = time.Now()
-	if err == nil {
-		rt.HealthCheck.Healthy = true
-	} else {
-		rt.HealthCheck.Healthy = false
-	}
+	rt.SetHealth(err == nil, time.Now())
+	return err
+}
+
+// Probe performs the same connectivity check as [Healthcheck] but never
+// mutates the [HealthCheck] record. The coordinated health loop uses it so
+// that a probe whose result cannot be published leaves the in-memory,
+// already-adopted state untouched. It runs against a dedicated health
+// connection pool so probing never occupies a slot in the user-facing RPC
+// pool. For a NETCONF router it opens and closes a NETCONF session.
+func (rt *RouterInstance) Probe(ctx context.Context) error {
+	_, err := rt.exec(WithPoolScope(ctx, PoolScopeHealth), []string{})
 	return err
 }
 

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connectinprocess"
 	"github.com/AS203038/looking-glass/pkg/errs"
 	"github.com/AS203038/looking-glass/pkg/routers"
 	"github.com/AS203038/looking-glass/pkg/utils"
@@ -317,7 +316,7 @@ func TestLookingGlassService(t *testing.T) {
 	srv := NewLookingGlassService(context.Background(), rts)
 	server := newServer(srv)
 	cli := lookingglassconnect.NewLookingGlassServiceClient(
-		connect.NewClient(connectinprocess.New(server)),
+		connect.NewClient(lookingglassconnect.NewInProcessTransport(server)),
 	)
 	ctx := context.Background()
 
@@ -757,7 +756,7 @@ func TestBGPPeerRoutesLinkLocalPeer(t *testing.T) {
 	server := connect.NewServer()
 	lookingglassconnect.RegisterLookingGlassServiceHandler(server,
 		NewLookingGlassService(context.Background(), utils.RouterMap{router("ssh-router"), router("bmp-router")}))
-	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(connectinprocess.New(server)))
+	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(lookingglassconnect.NewInProcessTransport(server)))
 	ask := func(routerID int64, peer string) error {
 		_, err := cli.BGPPeerRoutes(context.Background(), &pb.BGPPeerRoutesRequest{
 			RouterId: routerID, PeerIp: peer, QueryType: pb.PeerRouteQueryType_PEER_ROUTE_QUERY_TYPE_RECEIVED,
@@ -854,7 +853,7 @@ func TestBGPPeerRoutesCommandNeedsPeerOperand(t *testing.T) {
 		}
 	}
 	server := newServer(NewLookingGlassService(context.Background(), utils.RouterMap{router("ros", "mikrotik_routeros"), router("bird", "bird")}))
-	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(connectinprocess.New(server)))
+	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(lookingglassconnect.NewInProcessTransport(server)))
 
 	for _, tc := range []struct {
 		name     string
@@ -912,7 +911,7 @@ func TestBGPPeerRoutesAristaEOSFamilySelection(t *testing.T) {
 		HealthCheck: &utils.HealthCheck{Healthy: true},
 	}
 	server := newServer(NewLookingGlassService(context.Background(), utils.RouterMap{ri}))
-	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(connectinprocess.New(server)))
+	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(lookingglassconnect.NewInProcessTransport(server)))
 
 	if _, err := cli.BGPPeerRoutes(context.Background(), &pb.BGPPeerRoutesRequest{
 		RouterId:  1,
@@ -1032,7 +1031,7 @@ func TestBGPPeerRoutesBMPPagination(t *testing.T) {
 			HealthCheck: &utils.HealthCheck{Healthy: true},
 		},
 	}))
-	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(connectinprocess.New(server)))
+	cli := lookingglassconnect.NewLookingGlassServiceClient(connect.NewClient(lookingglassconnect.NewInProcessTransport(server)))
 
 	page1, err := cli.BGPPeerRoutes(context.Background(), &pb.BGPPeerRoutesRequest{
 		RouterId:  1,

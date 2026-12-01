@@ -145,13 +145,23 @@ Single proto file (`lookingglass/v0/lookingglass.proto`) generates Go *and* Type
 | Goroutine kind            | Lifetime              | Synchronisation                                                                       |
 | ------------------------- | --------------------- | ------------------------------------------------------------------------------------- |
 | HTTP request handlers     | One per request       | Stateless — each request is independent; no shared mutable state.                     |
-| Health-check ticker       | One process-wide      | Reads/writes `HealthCheck` fields on each `RouterInstance` (single writer per router). |
+| Health sweep workers      | Bounded pool per sweep, plus one lease-maintenance goroutine | Per-router lease ownership in Redis (`pkg/health`); `RouterInstance.SetHealth`/`HealthSnapshot` guarded by an `RWMutex`. |
 | Async cache writes        | One per cache miss    | Fire-and-forget Redis SET; errors logged.                                              |
 | Sentry flush on shutdown  | One                   | Internal to `sentry-go`.                                                              |
 
-There is **no shared mutable state** between request handlers. `RouterMap` is populated once at startup and treated as immutable thereafter; `_routers` in `pkg/routers` likewise. This is the property that makes the server horizontally scalable: replicas share nothing except (optionally) the Redis cache.
+There is **no shared mutable state** between request handlers. `RouterMap` is populated once at startup and treated as immutable thereafter; `_routers` in `pkg/routers` likewise. This is the property that makes the server horizontally scalable: replicas share nothing except (optionally) Redis, which now also coordinates health probing.
 
-The HealthCheck struct is technically read concurrently from RPC handlers and written concurrently from the ticker, but it holds only scalar values (`bool`, `time.Time`), so Go's memory model makes the race benign in practice — readers may see a slightly stale snapshot, never a torn struct.
+### Coordinated health probing
+
+In a multi-replica deployment exactly one replica probes a given router at any time. The `pkg/health` coordinator implements this with a Redis-backed, fencing-token lease:
+
+* A replica that wins the `lg:health:lease:<router>` key (`SET NX PX`) becomes the holder, keeps the lease across sweeps, and renews it continuously. Other replicas read the published outcome instead of probing.
+* Every publication carries a monotonic fencing token. The state write is a Lua compare-and-swap that rejects any outcome whose token is not newer than the published one, so an expired/slow holder can never overwrite a newer result.
+* A holder that crashes or stalls stops renewing; once the lease TTL (70s) elapses a survivor acquires the next token and takes over. Followers ignore outcomes older than the freshness window (2 min).
+* A failed publish never mutates the adopted in-memory state: the probe itself (`RouterInstance.Probe`) does not touch `HealthCheck`, and the read model is updated only after an outcome is actually adopted. With Redis unreachable and no verdict adopted yet, a local probe stands in marked `local-unpublished`; once a verdict exists, memory is frozen until Redis recovers.
+* BMP activity continues to override an SSH probe failure (active BMP → healthy), preserving the historical rule.
+
+`HealthCheck` is read concurrently by RPC handlers (`GetRouters`) and written by the sweep, so all access goes through the `RouterInstance.SetHealth`/`HealthSnapshot` RWMutex-guarded accessors rather than direct field mutation.
 
 ## Request lifecycle (Ping example)
 

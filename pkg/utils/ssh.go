@@ -230,8 +230,38 @@ func (p *sshPool) Recycle(client *ssh.Client, router *RouterConfig, success bool
 
 // poolKey is the connection identity of a device. Device names need not be
 // unique, and an idle connection keeps the credentials of its handshake.
+// The scope separates pools used by different traffic classes so a
+// background health probe can never exhaust the slots reserved for
+// user-facing RPCs on a tightly-sized pool.
 type poolKey struct {
 	name, hostname, username, password, sshKey, sshCert string
+	scope                                               string
+}
+
+// PoolScope labels a connection pool's traffic class.
+type PoolScope string
+
+const (
+	// PoolScopeRPC is the default pool serving user-facing commands.
+	PoolScopeRPC PoolScope = "rpc"
+	// PoolScopeHealth serves background reachability probes only.
+	PoolScopeHealth PoolScope = "health"
+)
+
+type poolScopeKeyType struct{}
+
+var poolScopeKey poolScopeKeyType
+
+// WithPoolScope returns a context that selects the named pool scope.
+func WithPoolScope(ctx context.Context, scope PoolScope) context.Context {
+	return context.WithValue(ctx, poolScopeKey, scope)
+}
+
+func poolScopeFromContext(ctx context.Context) PoolScope {
+	if s, ok := ctx.Value(poolScopeKey).(PoolScope); ok && s != "" {
+		return s
+	}
+	return PoolScopeRPC
 }
 
 var (
@@ -240,10 +270,22 @@ var (
 )
 
 func getPool(router *RouterConfig) *sshPool {
+	return getPoolScoped(router, PoolScopeRPC)
+}
+
+func getPoolScoped(router *RouterConfig, scope PoolScope) *sshPool {
 	poolsMu.Lock()
 	defer poolsMu.Unlock()
 
-	key := poolKey{router.Name, router.Hostname, router.Username, router.Password, router.SSHKey, router.SSHCert}
+	key := poolKey{
+		name:     router.Name,
+		hostname: router.Hostname,
+		username: router.Username,
+		password: router.Password,
+		sshKey:   router.SSHKey,
+		sshCert:  router.SSHCert,
+		scope:    string(scope),
+	}
 	pool, ok := pools[key]
 	if !ok {
 		pool = &sshPool{
@@ -356,7 +398,7 @@ func execOnClient(ctx context.Context, client *ssh.Client, router *RouterConfig,
 // connection closes and the request ends with [errs.ExecCanceled] or [errs.ExecTimeout].
 func SSHExec(ctx context.Context, router *RouterConfig, cmd []string) ([]string, error) {
 	timeout := router.commandTimeout(sshCommandTimeout)
-	return withSSHClient(router, len(cmd), true, func(client *ssh.Client) ([]string, error) {
+	return withSSHClient(ctx, router, len(cmd), true, func(client *ssh.Client) ([]string, error) {
 		execCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		closed := make(chan struct{})
@@ -394,7 +436,7 @@ func execLogLevel(ctx context.Context) slog.Level {
 // only when pooling is off. When reuse is false, the client is new and is
 // closed after run, and the pool only limits the open connections. commands is
 // only logged.
-func withSSHClient(router *RouterConfig, commands int, reuse bool, run func(*ssh.Client) ([]string, error)) ([]string, error) {
+func withSSHClient(ctx context.Context, router *RouterConfig, commands int, reuse bool, run func(*ssh.Client) ([]string, error)) ([]string, error) {
 	if !router.HasSSHCredentials() {
 		return nil, errs.AuthFailed
 	}
@@ -424,8 +466,9 @@ func withSSHClient(router *RouterConfig, commands int, reuse bool, run func(*ssh
 		return run(client)
 	}
 
-	// Pooled Execution Path
-	pool := getPool(router)
+	// Pooled Execution Path. The scope keeps health-probe connections out
+	// of the user-facing pool so background traffic cannot starve an RPC.
+	pool := getPoolScoped(router, poolScopeFromContext(ctx))
 	client, err := pool.Checkout(router, reuse, func() (*ssh.ClientConfig, error) {
 		config, _, err := sshClientConfig(router)
 		return config, err
