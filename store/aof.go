@@ -5,15 +5,29 @@
 // Each array contains the command name and its arguments as bulk strings.
 // On startup the AOF is replayed by parsing each RESP array and invoking the
 // corresponding store method, reconstructing the dataset.
+//
+// AOF rewrite protocol (see rewrite.go):
+// A rewrite builds a compacted image in a temporary file while ordinary writes
+// keep appending to the active AOF. A barrier taken with all shard write locks
+// defines the rewrite point; the byte offset of the active AOF at that point
+// is recorded. At commit time, under the store-wide AOF log lock, all bytes
+// appended after that offset are copied into the temporary file (so every
+// write that arrived during the rewrite is preserved in order), the active
+// writer is detached, the temporary file is atomically renamed over the AOF
+// path, and the long-lived writer is reopened on the new file. Any failure
+// before the rename leaves the original AOF and its writer fully usable; a
+// failed rename reopens the original log.
 package store
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,11 +59,19 @@ func (p FsyncPolicy) String() string {
 	}
 }
 
-// AOFWriter handles append-only file operations. It is safe for concurrent use.
+// ErrAOFClosed is returned by AOFWriter operations after the writer has been
+// closed or detached without a replacement file attached.
+var ErrAOFClosed = errors.New("aof writer is closed")
+
+// AOFWriter handles append-only file operations. It is safe for concurrent
+// use. The underlying file can be swapped in place via detachForRewrite and
+// openAt, which lets a rewrite atomically replace the AOF path without ever
+// exposing a closed writer to loggers.
 type AOFWriter struct {
 	file        *os.File
 	writer      *bufio.Writer
 	done        chan struct{}
+	closeOnce   sync.Once
 	filename    string
 	mu          sync.Mutex
 	fsyncPolicy FsyncPolicy
@@ -88,11 +110,13 @@ func (w *AOFWriter) backgroundFsync() {
 			return
 		case <-ticker.C:
 			w.mu.Lock()
-			if err := w.writer.Flush(); err != nil {
-				slog.Warn("aof background fsync: failed to flush", "error", err)
-			}
-			if err := w.file.Sync(); err != nil {
-				slog.Warn("aof background fsync: failed to sync", "error", err)
+			if w.file != nil && w.writer != nil {
+				if err := w.writer.Flush(); err != nil {
+					slog.Warn("aof background fsync: failed to flush", "error", err)
+				}
+				if err := w.file.Sync(); err != nil {
+					slog.Warn("aof background fsync: failed to sync", "error", err)
+				}
 			}
 			w.mu.Unlock()
 		}
@@ -101,11 +125,16 @@ func (w *AOFWriter) backgroundFsync() {
 
 // LogOperation appends a RESP-encoded command to the AOF. The behavior depends
 // on the configured fsync policy: FsyncAlways performs an immediate fsync,
-// FsyncEverySec relies on the background goroutine, and FsyncNo leaves flushing
-// to the OS. LogOperation is safe for concurrent use.
+// FsyncEverySec relies on the background goroutine (each call still flushes
+// its buffered bytes to the OS), and FsyncNo leaves flushing to the OS.
+// LogOperation is safe for concurrent use.
 func (w *AOFWriter) LogOperation(cmd []string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	if w.file == nil || w.writer == nil {
+		return ErrAOFClosed
+	}
 
 	data := resp.FormatCommand(cmd)
 	if _, err := w.writer.Write(data); err != nil {
@@ -117,27 +146,124 @@ func (w *AOFWriter) LogOperation(cmd []string) error {
 	}
 
 	if w.fsyncPolicy == FsyncAlways {
-		return w.file.Sync()
+		if err := w.file.Sync(); err != nil {
+			return fmt.Errorf("failed to sync operation: %w", err)
+		}
 	}
 
 	return nil
 }
 
-// Close flushes any buffered data, stops the background fsync goroutine,
-// and closes the underlying file.
-func (w *AOFWriter) Close() error {
-	if w.done != nil {
-		close(w.done)
-		w.done = nil
+// currentSize returns the current size of the underlying AOF file in bytes.
+func (w *AOFWriter) currentSize() (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, ErrAOFClosed
 	}
+	info, err := w.file.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("failed to stat AOF file: %w", err)
+	}
+	return info.Size(), nil
+}
+
+// appendRange copies the byte range [start, end) of the active AOF file into
+// dst. It is used by the rewrite commit to carry commands logged after the
+// snapshot barrier into the compacted temporary file. The writer handle is
+// opened write-only, so a separate read-only handle is used for the copy
+// (this matters on Windows, where reading a write-only handle is denied).
+func (w *AOFWriter) appendRange(dst *os.File, start, end int64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return ErrAOFClosed
+	}
+	if end <= start {
+		return nil
+	}
+
+	readFile, err := os.Open(w.filename)
+	if err != nil {
+		return fmt.Errorf("failed to open AOF for delta copy: %w", err)
+	}
+	defer readFile.Close()
+
+	section := io.NewSectionReader(readFile, start, end-start)
+	if _, err := io.Copy(dst, section); err != nil {
+		return fmt.Errorf("failed to copy AOF range [%d,%d): %w", start, end, err)
+	}
+	return nil
+}
+
+// detachForRewrite flushes and closes the current underlying file but keeps
+// the AOFWriter object alive. A subsequent openAt attaches a new file. While
+// detached, LogOperation returns ErrAOFClosed and the background fsync loop
+// skips ticks.
+func (w *AOFWriter) detachForRewrite() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.writer != nil {
+		if err := w.writer.Flush(); err != nil {
+			return fmt.Errorf("failed to flush AOF before switch: %w", err)
+		}
+	}
+	if w.file != nil {
+		if err := w.file.Close(); err != nil {
+			return fmt.Errorf("failed to close AOF before switch: %w", err)
+		}
+	}
+	w.file = nil
+	w.writer = nil
+	return nil
+}
+
+// openAt attaches (creating if necessary) the file at filename for appended
+// writes. It is used both to activate the rewritten AOF and to restore the
+// original log when a rename fails after detachment.
+func (w *AOFWriter) openAt(filename string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.file != nil {
+		// Already attached; nothing to do.
+		return nil
+	}
+	file, err := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open AOF file %s: %w", filename, err)
+	}
+	w.file = file
+	w.writer = bufio.NewWriter(file)
+	return nil
+}
+
+// Close flushes any buffered data, stops the background fsync goroutine,
+// and closes the underlying file. It is idempotent and safe for concurrent
+// use.
+func (w *AOFWriter) Close() error {
+	w.closeOnce.Do(func() {
+		close(w.done)
+	})
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if err := w.writer.Flush(); err != nil {
-		return err
+	var closeErr error
+	if w.writer != nil {
+		if err := w.writer.Flush(); err != nil {
+			closeErr = err
+		}
 	}
-	return w.file.Close()
+	if w.file != nil {
+		if err := w.file.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+	w.file = nil
+	w.writer = nil
+	return closeErr
 }
 
 // Filename returns the path to the AOF file.
@@ -148,6 +274,48 @@ func (w *AOFWriter) Filename() string {
 // FsyncPolicy returns the current durability policy of the writer.
 func (w *AOFWriter) FsyncPolicy() FsyncPolicy {
 	return w.fsyncPolicy
+}
+
+// parseTTLArgs interprets an optional TTL suffix in a SET/restore command.
+// Supported forms (case-insensitive keyword):
+//
+//	SET key value EX  <seconds>   (relative, legacy)
+//	SET key value PX  <millis>    (relative)
+//	SET key value EXAT <unix-sec> (absolute)
+//	SET key value PXAT <unix-ms>  (absolute, emitted by current rewrites/logs)
+//
+// It returns the absolute expiration time and true when a valid TTL suffix
+// was present.
+func parseTTLArgs(args []string) (*time.Time, bool) {
+	if len(args) < 5 {
+		return nil, false
+	}
+	value, err := strconv.ParseInt(args[4], 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	switch strings.ToUpper(args[3]) {
+	case "EX":
+		if value < 0 {
+			return nil, false
+		}
+		t := time.Now().Add(time.Duration(value) * time.Second)
+		return &t, true
+	case "PX":
+		if value < 0 {
+			return nil, false
+		}
+		t := time.Now().Add(time.Duration(value) * time.Millisecond)
+		return &t, true
+	case "EXAT":
+		t := time.Unix(value, 0)
+		return &t, true
+	case "PXAT":
+		t := time.UnixMilli(value)
+		return &t, true
+	default:
+		return nil, false
+	}
 }
 
 // LoadAOF replays operations from the AOF file to reconstruct the store state.
@@ -196,12 +364,10 @@ func (s *Store) LoadAOF(filename string) error {
 			}
 		}
 
-		switch args[0] {
+		switch strings.ToUpper(args[0]) {
 		case "SET":
-			if len(args) >= 5 && args[3] == "EX" {
-				seconds, _ := strconv.Atoi(args[4])
-				expiry := time.Now().Add(time.Duration(seconds) * time.Second)
-				replay("SET", func() error { return s.Set(args[1], args[2], &expiry) })
+			if expiry, ok := parseTTLArgs(args); ok {
+				replay("SET", func() error { return s.Set(args[1], args[2], expiry) })
 			} else if len(args) >= 3 {
 				replay("SET", func() error { return s.Set(args[1], args[2], nil) })
 			}
@@ -220,6 +386,40 @@ func (s *Store) LoadAOF(filename string) error {
 		case "INCR":
 			if len(args) >= 2 {
 				replay("INCR", func() error { _, err := s.Incr(args[1]); return err })
+			}
+		case "EXPIRE":
+			if len(args) >= 3 {
+				seconds, _ := strconv.Atoi(args[2])
+				replay("EXPIRE", func() error {
+					s.Expire(args[1], time.Duration(seconds)*time.Second)
+					return nil
+				})
+			}
+		case "PEXPIRE":
+			if len(args) >= 3 {
+				millis, _ := strconv.ParseInt(args[2], 10, 64)
+				replay("PEXPIRE", func() error {
+					s.Expire(args[1], time.Duration(millis)*time.Millisecond)
+					return nil
+				})
+			}
+		case "EXPIREAT":
+			if len(args) >= 3 {
+				seconds, _ := strconv.ParseInt(args[2], 10, 64)
+				at := time.Unix(seconds, 0)
+				replay("EXPIREAT", func() error {
+					s.ExpireAt(args[1], at)
+					return nil
+				})
+			}
+		case "PEXPIREAT":
+			if len(args) >= 3 {
+				millis, _ := strconv.ParseInt(args[2], 10, 64)
+				at := time.UnixMilli(millis)
+				replay("PEXPIREAT", func() error {
+					s.ExpireAt(args[1], at)
+					return nil
+				})
 			}
 		case "LPUSH":
 			if len(args) >= 3 {
@@ -257,18 +457,36 @@ func (s *Store) EnableAOF(filename string, policy FsyncPolicy) error {
 	if err != nil {
 		return err
 	}
+
+	s.logMu.Lock()
+	old := s.aof
 	s.aof = writer
+	s.logMu.Unlock()
+
+	if old != nil {
+		if err := old.Close(); err != nil {
+			slog.Warn("failed to close previous AOF writer", "error", err)
+		}
+	}
+
 	slog.Info("aof persistence enabled", "path", filename, "fsync_policy", policy.String(), "component", "aof")
 	return nil
 }
 
 // DisableAOF closes the current AOF writer and detaches it from the store.
+// Any in-flight rewrite is allowed to finish first so the two subsystems
+// never tear the log down concurrently.
 func (s *Store) DisableAOF() error {
-	if s.aof != nil {
-		if err := s.aof.Close(); err != nil {
-			return err
-		}
-		s.aof = nil
+	s.rewriteMu.Lock()
+	defer s.rewriteMu.Unlock()
+
+	s.logMu.Lock()
+	writer := s.aof
+	s.aof = nil
+	s.logMu.Unlock()
+
+	if writer != nil {
+		return writer.Close()
 	}
 	return nil
 }

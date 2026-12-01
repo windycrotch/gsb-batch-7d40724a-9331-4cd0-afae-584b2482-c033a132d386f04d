@@ -12,7 +12,12 @@ func (s *Store) SetUnlocked(key string, value interface{}, expiry *time.Time) er
 		Value:     value,
 		ExpiresAt: expiry,
 	}
-	s.logAOF([]string{"SET", key, fmt.Sprintf("%v", value)})
+	if expiry != nil {
+		s.logAOF([]string{"SET", key, fmt.Sprintf("%v", value), "PXAT",
+			strconv.FormatInt(expiry.UnixMilli(), 10)})
+	} else {
+		s.logAOF([]string{"SET", key, fmt.Sprintf("%v", value)})
+	}
 	return nil
 }
 
@@ -94,6 +99,7 @@ func (s *Store) ExpireUnlocked(key string, duration time.Duration) bool {
 	}
 	expiresAt := time.Now().Add(duration)
 	entry.ExpiresAt = &expiresAt
+	s.logAOF([]string{"PEXPIREAT", key, strconv.FormatInt(expiresAt.UnixMilli(), 10)})
 	return true
 }
 

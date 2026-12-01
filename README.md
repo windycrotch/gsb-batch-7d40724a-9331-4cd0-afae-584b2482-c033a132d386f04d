@@ -141,7 +141,7 @@ Kache supports two complementary persistence mechanisms that can be enabled simu
 
 **RDB Snapshots** — A progressive shard-by-shard snapshot written in a custom binary format with a `KACHE` header. Each shard is serialized under its own read lock, so no full-store freeze is needed. Trigger a background save with the `BGSAVE` command.
 
-**AOF (Append-Only File)** — A RESP-format journal that logs every write command. Supports three fsync policies: `always` (safest), `everysec` (default, good balance), and `no` (OS-managed). Background compaction via the `BGREWRITEAOF` command rewrites the log with only the current dataset, using an atomic rename for crash safety.
+**AOF (Append-Only File)** — A RESP-format journal that logs every write command. Supports three fsync policies: `always` (safest), `everysec` (default, good balance), and `no` (OS-managed). Background compaction via the `BGREWRITEAOF` command rewrites the log with only the current dataset. The rewrite is transparent to clients and lossless under concurrent writes: a barrier taken with all shard locks records the active log offset, the compacted snapshot is written to a temp file, and at commit the commands appended after the barrier are copied into the temp file as a delta tail before an atomic rename and in-place writer handoff. TTLs are serialized as absolute `PXAT`/`PEXPIREAT` timestamps so restart preserves the original deadline. Rewrites are single-flight (duplicate triggers are no-ops), and any failure while writing or replacing the temp file leaves the original AOF attached and replayable; a failed rename reopens the old log so subsequent writes continue to be recovered.
 
 ## Testing
 
