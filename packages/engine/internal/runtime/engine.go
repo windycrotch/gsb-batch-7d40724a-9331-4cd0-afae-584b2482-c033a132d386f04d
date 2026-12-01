@@ -51,6 +51,10 @@ type Engine struct {
 	processingAt time.Duration
 	processing   bool
 	restored     bool
+	// restoredPaused records that the checkpoint the engine was built from was
+	// captured while the simulation was paused. Start must bring the runtime
+	// up in the paused state instead of resuming the loop on its own.
+	restoredPaused bool
 }
 
 func New(
@@ -229,6 +233,7 @@ func (e *Engine) restoreCheckpoint(checkpoint *types.EngineCheckpoint) error {
 		realClock.SetElapsed(time.Duration(checkpoint.State.ElapsedMilliseconds) * time.Millisecond)
 	}
 	e.restored = true
+	e.restoredPaused = checkpoint.State.Status == contracts.SimulationStatusPaused
 	return nil
 }
 
@@ -245,6 +250,11 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	if lifecycleClock, ok := e.clock.(types.LifecycleClock); ok {
 		lifecycleClock.Start()
+		if e.restoredPaused {
+			// A checkpoint captured while paused must come back paused: freeze
+			// the clock at the restored elapsed time instead of letting it run.
+			lifecycleClock.Pause()
+		}
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -252,6 +262,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.runContext = runCtx
 	e.done = make(chan struct{})
 	e.state.Status = contracts.SimulationStatusRunning
+	if e.restoredPaused {
+		e.state.Status = contracts.SimulationStatusPaused
+	}
 	events := []contracts.SimulationEvent{
 		e.newEventLocked(
 			contracts.SimulationStarted,
@@ -329,6 +342,18 @@ func (e *Engine) Start(ctx context.Context) error {
 				scheduled.ID,
 			))
 		}
+	}
+	if e.restoredPaused {
+		// Keep the event stream consistent with the restored lifecycle state so
+		// subscribers and the persisted log do not observe a running run that
+		// is actually paused.
+		events = append(events, e.newEventLocked(
+			contracts.SimulationPaused,
+			"simulation restored paused",
+			"",
+			"",
+			"",
+		))
 	}
 	e.mu.Unlock()
 

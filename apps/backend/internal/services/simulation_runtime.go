@@ -26,6 +26,11 @@ type SimulationEventFilters struct {
 }
 
 func (s *SimulationService) SetSpeed(speed float64) (contracts.SimulationSnapshot, error) {
+	// SetSpeed is a lifecycle-adjacent control: it must serialize with start,
+	// pause, resume and stop so a concurrent pair of control requests either
+	// applies in arrival order or is rejected, never both.
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
 	runtime, err := s.currentEngine()
 	if err != nil {
 		return contracts.SimulationSnapshot{}, err

@@ -324,7 +324,15 @@ func (s *SimulationService) Pause() (contracts.SimulationSnapshot, error) {
 		return contracts.SimulationSnapshot{}, err
 	}
 	if err := runtime.Pause(); err != nil {
-		return contracts.SimulationSnapshot{}, err
+		return contracts.SimulationSnapshot{}, wrapEngineCommandError("pause simulation", err)
+	}
+	// Make the paused state durable right away. A checkpoint written while
+	// paused must restore as paused after a backend restart, and waiting for
+	// the periodic checkpoint would leave a window where a crash resumes the
+	// run instead. Persistence is best-effort here: the engine is already
+	// paused, so a storage failure must not report the pause as failed.
+	if err := s.flushPersistence(context.Background()); err != nil {
+		log.Printf("simulation pause checkpoint flush failed: %v", err)
 	}
 	snapshot := runtime.Snapshot()
 	s.publishSnapshot(snapshot)
@@ -339,7 +347,7 @@ func (s *SimulationService) Resume() (contracts.SimulationSnapshot, error) {
 		return contracts.SimulationSnapshot{}, err
 	}
 	if err := runtime.Resume(); err != nil {
-		return contracts.SimulationSnapshot{}, err
+		return contracts.SimulationSnapshot{}, wrapEngineCommandError("resume simulation", err)
 	}
 	snapshot := runtime.Snapshot()
 	s.publishSnapshot(snapshot)
@@ -354,10 +362,15 @@ func (s *SimulationService) Stop(ctx context.Context) (contracts.SimulationSnaps
 		return contracts.SimulationSnapshot{}, err
 	}
 	if err := runtime.Stop(ctx); err != nil {
-		return contracts.SimulationSnapshot{}, err
+		return contracts.SimulationSnapshot{}, wrapEngineCommandError("stop simulation", err)
 	}
 	if err := s.flushPersistence(ctx); err != nil {
-		return contracts.SimulationSnapshot{}, err
+		// The engine is stopped but the history could not be persisted. The
+		// run must not be marked as ended, and the stopped run must never be
+		// auto-resumed after a restart, so clear (or terminally mark) the
+		// checkpoint on a best-effort basis before reporting the failure.
+		s.discardCheckpointBestEffort()
+		return contracts.SimulationSnapshot{}, fmt.Errorf("flush simulation events before stop: %w", err)
 	}
 	if s.checkpointStore != nil {
 		if err := s.checkpointStore.Clear(); err != nil {
@@ -375,6 +388,36 @@ func (s *SimulationService) Stop(ctx context.Context) (contracts.SimulationSnaps
 	}
 	s.publishSnapshot(snapshot)
 	return snapshot, nil
+}
+
+// discardCheckpointBestEffort removes any resumable checkpoint for the
+// current run. It is used when a transition has already been applied to the
+// engine but its durable state could not be written: a stopped run must
+// never come back to life after a backend restart.
+func (s *SimulationService) discardCheckpointBestEffort() {
+	if s.checkpointStore == nil {
+		return
+	}
+	if err := s.checkpointStore.Clear(); err != nil {
+		log.Printf("clear simulation checkpoint after persistence failure: %v", err)
+		s.mu.RLock()
+		runtime := s.engine
+		runID := s.activeRunID
+		s.mu.RUnlock()
+		if runtime == nil || runID == "" {
+			return
+		}
+		state, _ := runtime.StateAndMetrics()
+		// A terminal marker is a checkpoint that only records the final state;
+		// the restore path clears it instead of resuming the run.
+		marker := types.EngineCheckpoint{RunID: runID, State: state}
+		if state.Status != contracts.SimulationStatusStopped && state.Status != contracts.SimulationStatusFailed {
+			marker.State.Status = contracts.SimulationStatusStopped
+		}
+		if err := s.checkpointStore.Save(marker); err != nil {
+			log.Printf("write terminal simulation checkpoint marker: %v", err)
+		}
+	}
 }
 
 func (s *SimulationService) Snapshot() (contracts.SimulationSnapshot, error) {
@@ -694,9 +737,24 @@ func isLifecycleEvent(eventType contracts.SimulationEventType) bool {
 	}
 }
 
+// flushBeforeLogRead makes every queued event durable before a log query is
+// served, so readers never observe a run history that is missing events the
+// simulation has already emitted. A closed persistence worker (deleted
+// profile) is not an error: the store can still be read.
+func (s *SimulationService) flushBeforeLogRead() error {
+	err := s.flushPendingPersistence(context.Background(), false)
+	if errors.Is(err, os.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
 func (s *SimulationService) ListLogs() (contracts.SimulationRunsResponse, error) {
 	if s.logStore == nil {
 		return contracts.SimulationRunsResponse{Runs: []contracts.SimulationRun{}, Total: 0}, nil
+	}
+	if err := s.flushBeforeLogRead(); err != nil {
+		return contracts.SimulationRunsResponse{}, err
 	}
 	return s.logStore.List()
 }
@@ -705,6 +763,9 @@ func (s *SimulationService) GetLog(id string) (contracts.SimulationRun, []contra
 	if s.logStore == nil {
 		return contracts.SimulationRun{}, nil, os.ErrNotExist
 	}
+	if err := s.flushBeforeLogRead(); err != nil {
+		return contracts.SimulationRun{}, nil, err
+	}
 	return s.logStore.Get(id)
 }
 
@@ -712,12 +773,18 @@ func (s *SimulationService) GetLogRun(id string) (contracts.SimulationRun, error
 	if s.logStore == nil {
 		return contracts.SimulationRun{}, os.ErrNotExist
 	}
+	if err := s.flushBeforeLogRead(); err != nil {
+		return contracts.SimulationRun{}, err
+	}
 	return s.logStore.GetRun(id)
 }
 
 func (s *SimulationService) GetLogEvents(id string, query SimulationLogEventQuery) (contracts.SimulationEventsResponse, error) {
 	if s.logStore == nil {
 		return contracts.SimulationEventsResponse{}, os.ErrNotExist
+	}
+	if err := s.flushBeforeLogRead(); err != nil {
+		return contracts.SimulationEventsResponse{}, err
 	}
 	return s.logStore.Events(id, query)
 }
