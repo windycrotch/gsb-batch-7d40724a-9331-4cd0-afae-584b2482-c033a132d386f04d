@@ -1,0 +1,6 @@
+resources:
+- manager.yaml
+images:
+- name: controller
+  newName: casbin/casdoor-operator
+  newTag: latest

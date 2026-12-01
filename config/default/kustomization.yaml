@@ -1,0 +1,6 @@
+namespace: casdoor-operator-system
+namePrefix: casdoor-operator-
+resources:
+- ../crd
+- ../rbac
+- ../manager
