@@ -1,0 +1,20 @@
+meta {
+  name: Delete Book with loan history (expect 409)
+  type: http
+  seq: 1
+}
+
+delete {
+  url: {{baseUrl}}/api/v1/books/{{bookId}}
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("status 409 — loan history is preserved, not silently cascaded away", function() {
+    expect(res.getStatus()).to.equal(409);
+  });
+  test("specific message", function() {
+    expect(res.getBody().error.message).to.eql('book has loan history and cannot be deleted');
+  });
+}

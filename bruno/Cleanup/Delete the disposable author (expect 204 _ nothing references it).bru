@@ -1,0 +1,17 @@
+meta {
+  name: Delete the disposable author (expect 204 — nothing references it)
+  type: http
+  seq: 5
+}
+
+delete {
+  url: {{baseUrl}}/api/v1/authors/{{disposableAuthorId}}
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("status 204", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}

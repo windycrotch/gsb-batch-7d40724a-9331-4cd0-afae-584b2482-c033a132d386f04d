@@ -1,0 +1,17 @@
+meta {
+  name: List Loan History for the Borrower
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/api/v1/borrowers/{{borrowerId}}/loans
+  body: none
+  auth: none
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

@@ -1,0 +1,9 @@
+{
+  "version": "1",
+  "name": "Library Management Backend",
+  "type": "collection",
+  "ignore": [
+    "node_modules",
+    ".git"
+  ]
+}

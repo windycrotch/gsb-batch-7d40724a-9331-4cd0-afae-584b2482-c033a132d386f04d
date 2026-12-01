@@ -1,0 +1,20 @@
+meta {
+  name: Delete Author referenced by a book (expect 409)
+  type: http
+  seq: 2
+}
+
+delete {
+  url: {{baseUrl}}/api/v1/authors/{{authorId}}
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("status 409", function() {
+    expect(res.getStatus()).to.equal(409);
+  });
+  test("specific message", function() {
+    expect(res.getBody().error.message).to.eql('author has books in the catalog and cannot be deleted');
+  });
+}

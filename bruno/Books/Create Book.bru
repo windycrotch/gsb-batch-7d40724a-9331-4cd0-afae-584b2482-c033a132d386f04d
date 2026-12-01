@@ -1,0 +1,40 @@
+meta {
+  name: Create Book
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/v1/books
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "isbn": "ISBN-{{$timestamp}}",
+    "title": "Dune",
+    "authorId": {{authorId}},
+    "genre": "Science Fiction",
+    "publishedYear": 1965,
+    "totalCopies": 3
+  }
+}
+
+script:post-response {
+  const body = res.getBody();
+  bru.setVar("bookId", String(body.data.id));
+}
+
+tests {
+  const body = res.getBody();
+  test("status 201", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("has id", function() {
+    expect(body.data.id).to.be.a("number");
+  });
+  test("starts with 3 available copies", function() {
+    expect(body.data.availableCopies).to.eql(3);
+  });
+}

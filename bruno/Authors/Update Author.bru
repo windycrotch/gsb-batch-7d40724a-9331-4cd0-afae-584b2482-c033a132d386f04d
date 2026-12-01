@@ -1,0 +1,24 @@
+meta {
+  name: Update Author
+  type: http
+  seq: 5
+}
+
+put {
+  url: {{baseUrl}}/api/v1/authors/{{authorId}}
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "name": "Frank Herbert",
+    "bio": "Updated bio via Postman."
+  }
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

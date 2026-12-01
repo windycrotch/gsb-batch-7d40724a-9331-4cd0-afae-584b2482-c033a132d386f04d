@@ -1,0 +1,515 @@
+{
+  "info": {
+    "name": "Library Management Backend",
+    "description": "Full API surface: health, auth, authors, books, borrowers, loans. Run top-to-bottom (Collection Runner) — later requests reuse variables captured by earlier ones (token, authorId, bookId, borrowerId, loanId).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{token}}", "type": "string" }
+    ]
+  },
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/health",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Readiness Check",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/readiness",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "Login (admin)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": { "type": "noauth" },
+            "body": { "mode": "raw", "raw": "{\n  \"username\": \"admin\",\n  \"password\": \"admin123\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('token present', () => pm.expect(body.data.token).to.be.a('string'));",
+              "pm.environment.set('token', body.data.token);"
+            ] } }
+          ]
+        },
+        {
+          "name": "Login - invalid credentials (expect 401)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "auth": { "type": "noauth" },
+            "body": { "mode": "raw", "raw": "{\n  \"username\": \"admin\",\n  \"password\": \"totally-wrong\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 401', () => pm.response.to.have.status(401));",
+              "pm.test('specific message, not a generic one', () => pm.expect(pm.response.json().error.message).to.eql('invalid username or password'));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Create author without a token (expect 401)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/authors",
+            "auth": { "type": "noauth" },
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Should Not Be Created\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 401', () => pm.response.to.have.status(401));",
+              "pm.test('specific message', () => pm.expect(pm.response.json().error.message).to.eql('missing bearer token'));"
+            ] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Authors",
+      "item": [
+        {
+          "name": "Create Author",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/authors",
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Frank Herbert\",\n  \"bio\": \"American science fiction author, best known for Dune.\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.test('has id', () => pm.expect(body.data.id).to.be.a('number'));",
+              "pm.environment.set('authorId', String(body.data.id));"
+            ] } }
+          ]
+        },
+        {
+          "name": "List Authors",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/authors?pageSize=100",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Get Author",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/authors/{{authorId}}",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Get nonexistent author (expect 404 with a specific message)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/authors/999999",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 404', () => pm.response.to.have.status(404));",
+              "pm.test('specific message, not a generic 500', () => pm.expect(pm.response.json().error.message).to.eql('author not found'));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Update Author",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/authors/{{authorId}}",
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Frank Herbert\",\n  \"bio\": \"Updated bio via Postman.\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Books",
+      "item": [
+        {
+          "name": "Create Book",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/books",
+            "body": { "mode": "raw", "raw": "{\n  \"isbn\": \"ISBN-{{$timestamp}}\",\n  \"title\": \"Dune\",\n  \"authorId\": {{authorId}},\n  \"genre\": \"Science Fiction\",\n  \"publishedYear\": 1965,\n  \"totalCopies\": 3\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.test('has id', () => pm.expect(body.data.id).to.be.a('number'));",
+              "pm.test('starts with 3 available copies', () => pm.expect(body.data.availableCopies).to.eql(3));",
+              "pm.environment.set('bookId', String(body.data.id));"
+            ] } }
+          ]
+        },
+        {
+          "name": "List Books",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/books?pageSize=100",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Get Book",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/books/{{bookId}}",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Get nonexistent book (expect 404 with a specific message)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/books/999999",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 404', () => pm.response.to.have.status(404));",
+              "pm.test('specific message, not a generic 500', () => pm.expect(pm.response.json().error.message).to.eql('book not found'));"
+            ] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Borrowers",
+      "item": [
+        {
+          "name": "Create Borrower",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/borrowers",
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Ada Lovelace\",\n  \"email\": \"ada.{{$timestamp}}@example.com\",\n  \"phone\": \"+1-202-555-0100\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.test('has id', () => pm.expect(body.data.id).to.be.a('number'));",
+              "pm.environment.set('borrowerId', String(body.data.id));",
+              "pm.environment.set('borrowerEmail', body.data.email);"
+            ] } }
+          ]
+        },
+        {
+          "name": "List Borrowers",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/borrowers?pageSize=100",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Get Borrower",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/borrowers/{{borrowerId}}",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Update Borrower",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/borrowers/{{borrowerId}}",
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Ada Lovelace-Byron\",\n  \"email\": \"{{borrowerEmail}}\",\n  \"phone\": \"+1-202-555-0100\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Loans",
+      "item": [
+        {
+          "name": "Borrow (create loan)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/loans",
+            "body": { "mode": "raw", "raw": "{\n  \"bookId\": {{bookId}},\n  \"borrowerId\": {{borrowerId}},\n  \"loanPeriodDays\": 14\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.test('status is active', () => pm.expect(body.data.status).to.eql('active'));",
+              "pm.environment.set('loanId', String(body.data.id));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Book has one fewer available copy after borrowing",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/books/{{bookId}}",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "pm.test('availableCopies is 2 of 3', () => pm.expect(pm.response.json().data.availableCopies).to.eql(2));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Borrow the last available copy again (still ok, 1 copy left)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/loans",
+            "body": { "mode": "raw", "raw": "{\n  \"bookId\": {{bookId}},\n  \"borrowerId\": {{borrowerId}},\n  \"loanPeriodDays\": 14\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 201 — proves multi-copy support, not a single is-borrowed boolean', () => pm.response.to.have.status(201));",
+              "pm.environment.set('secondLoanId', String(pm.response.json().data.id));"
+            ] } }
+          ]
+        },
+        {
+          "name": "List Loans",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/loans?pageSize=100",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Get Loan",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/loans/{{loanId}}",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "List Loan History for the Book",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/books/{{bookId}}/loans",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "pm.test('both loans show up', () => pm.expect(pm.response.json().data.length).to.eql(2));"
+            ] } }
+          ]
+        },
+        {
+          "name": "List Loan History for the Borrower",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/borrowers/{{borrowerId}}/loans",
+            "auth": { "type": "noauth" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Return Loan",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/loans/{{loanId}}/return"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));",
+              "pm.test('status is returned', () => pm.expect(pm.response.json().data.status).to.eql('returned'));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Return the same loan again (expect 409)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/loans/{{loanId}}/return"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 409', () => pm.response.to.have.status(409));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Return the second loan too (back to 3 available copies)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/loans/{{secondLoanId}}/return"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 200', () => pm.response.to.have.status(200));"
+            ] } }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Cleanup",
+      "item": [
+        {
+          "name": "Delete Book with loan history (expect 409)",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/v1/books/{{bookId}}"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 409 — loan history is preserved, not silently cascaded away', () => pm.response.to.have.status(409));",
+              "pm.test('specific message', () => pm.expect(pm.response.json().error.message).to.eql('book has loan history and cannot be deleted'));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Delete Author referenced by a book (expect 409)",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/v1/authors/{{authorId}}"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 409', () => pm.response.to.have.status(409));",
+              "pm.test('specific message', () => pm.expect(pm.response.json().error.message).to.eql('author has books in the catalog and cannot be deleted'));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Delete Borrower with loan history (expect 409)",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/v1/borrowers/{{borrowerId}}"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 409', () => pm.response.to.have.status(409));",
+              "pm.test('specific message', () => pm.expect(pm.response.json().error.message).to.eql('borrower has loan history and cannot be deleted'));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Create a disposable author (never referenced by a book)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/authors",
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Temporary Author\"\n}" }
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 201', () => pm.response.to.have.status(201));",
+              "pm.environment.set('disposableAuthorId', String(pm.response.json().data.id));"
+            ] } }
+          ]
+        },
+        {
+          "name": "Delete the disposable author (expect 204 — nothing references it)",
+          "request": {
+            "method": "DELETE",
+            "url": "{{baseUrl}}/api/v1/authors/{{disposableAuthorId}}"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 204', () => pm.response.to.have.status(204));"
+            ] } }
+          ]
+        }
+      ]
+    }
+  ]
+}

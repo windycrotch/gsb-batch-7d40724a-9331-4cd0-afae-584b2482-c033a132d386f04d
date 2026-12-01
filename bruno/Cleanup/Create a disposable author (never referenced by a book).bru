@@ -1,0 +1,27 @@
+meta {
+  name: Create a disposable author (never referenced by a book)
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/api/v1/authors
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "name": "Temporary Author"
+  }
+}
+
+script:post-response {
+  bru.setVar("disposableAuthorId", String(res.getBody().data.id));
+}
+
+tests {
+  test("status 201", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+}

@@ -1,0 +1,23 @@
+# Binaries
+/library-backend
+/bin/
+
+# Runtime SQLite database — created at startup, never commit real data
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Env files
+.env
+
+# Test / coverage artifacts
+coverage.txt
+coverage.html
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store

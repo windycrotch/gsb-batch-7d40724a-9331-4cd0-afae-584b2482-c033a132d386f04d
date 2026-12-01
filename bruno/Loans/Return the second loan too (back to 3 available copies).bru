@@ -1,0 +1,17 @@
+meta {
+  name: Return the second loan too (back to 3 available copies)
+  type: http
+  seq: 10
+}
+
+post {
+  url: {{baseUrl}}/api/v1/loans/{{secondLoanId}}/return
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

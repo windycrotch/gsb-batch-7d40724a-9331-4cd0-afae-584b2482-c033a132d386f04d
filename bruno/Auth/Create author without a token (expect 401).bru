@@ -1,0 +1,26 @@
+meta {
+  name: Create author without a token (expect 401)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/v1/authors
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "name": "Should Not Be Created"
+  }
+}
+
+tests {
+  test("status 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+  test("specific message", function() {
+    expect(res.getBody().error.message).to.eql('missing bearer token');
+  });
+}

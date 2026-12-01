@@ -1,0 +1,20 @@
+meta {
+  name: Delete Borrower with loan history (expect 409)
+  type: http
+  seq: 3
+}
+
+delete {
+  url: {{baseUrl}}/api/v1/borrowers/{{borrowerId}}
+  body: none
+  auth: inherit
+}
+
+tests {
+  test("status 409", function() {
+    expect(res.getStatus()).to.equal(409);
+  });
+  test("specific message", function() {
+    expect(res.getBody().error.message).to.eql('borrower has loan history and cannot be deleted');
+  });
+}

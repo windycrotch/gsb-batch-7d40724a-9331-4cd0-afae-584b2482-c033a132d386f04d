@@ -1,0 +1,35 @@
+meta {
+  name: Create Borrower
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/v1/borrowers
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "name": "Ada Lovelace",
+    "email": "ada.{{$timestamp}}@example.com",
+    "phone": "+1-202-555-0100"
+  }
+}
+
+script:post-response {
+  const body = res.getBody();
+  bru.setVar("borrowerId", String(body.data.id));
+  bru.setVar("borrowerEmail", body.data.email);
+}
+
+tests {
+  const body = res.getBody();
+  test("status 201", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("has id", function() {
+    expect(body.data.id).to.be.a("number");
+  });
+}

@@ -1,0 +1,25 @@
+meta {
+  name: Update Borrower
+  type: http
+  seq: 4
+}
+
+put {
+  url: {{baseUrl}}/api/v1/borrowers/{{borrowerId}}
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "name": "Ada Lovelace-Byron",
+    "email": "{{borrowerEmail}}",
+    "phone": "+1-202-555-0100"
+  }
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

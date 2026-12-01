@@ -1,0 +1,20 @@
+meta {
+  name: Get nonexistent book (expect 404 with a specific message)
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/api/v1/books/999999
+  body: none
+  auth: none
+}
+
+tests {
+  test("status 404", function() {
+    expect(res.getStatus()).to.equal(404);
+  });
+  test("specific message, not a generic 500", function() {
+    expect(res.getBody().error.message).to.eql('book not found');
+  });
+}

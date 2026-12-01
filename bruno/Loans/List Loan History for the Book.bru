@@ -1,0 +1,20 @@
+meta {
+  name: List Loan History for the Book
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{baseUrl}}/api/v1/books/{{bookId}}/loans
+  body: none
+  auth: none
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("both loans show up", function() {
+    expect(res.getBody().data.length).to.eql(2);
+  });
+}

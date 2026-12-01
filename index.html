@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library Management Backend — a REST API done properly</title>
+<meta name="description" content="A layered Go REST API for a library's catalog and lending: authors, books, borrowers, and transactional borrow/return — with an HTTP server, CLI, and REPL in one binary.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232f6f62'/%3E%3Cstop offset='1' stop-color='%23c8863a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='url(%23g)'/%3E%3Cpath d='M8 9h5.5a2.5 2.5 0 0 1 2.5 2.5V23a2 2 0 0 0-2-2H8V9Zm16 0h-5.5A2.5 2.5 0 0 0 16 11.5V23a2 2 0 0 1 2-2h6V9Z' fill='white'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#faf7f1;
+    --bg-alt:#f3ede2;
+    --panel:#ffffff;
+    --panel-hover:#fffdf9;
+    --border:rgba(28,24,16,.09);
+    --border-strong:rgba(28,24,16,.18);
+    --text:#211d15;
+    --text-dim:#655d4e;
+    --text-dimmer:#9a917e;
+    --accent1:#c8863a;
+    --accent2:#2f6f62;
+    --accent3:#4a5fd1;
+    --radius:14px;
+    --maxw:1180px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    background:var(--bg);
+    color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+    overflow-x:hidden;
+  }
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 28px}
+
+  /* background */
+  .bg-fx{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+  .blob{position:absolute;border-radius:50%;filter:blur(80px);opacity:.28}
+  .blob.b1{width:520px;height:520px;top:-200px;left:-140px;background:radial-gradient(circle,var(--accent2),transparent 70%);animation:drift1 24s ease-in-out infinite}
+  .blob.b2{width:460px;height:460px;top:80px;right:-160px;background:radial-gradient(circle,var(--accent1),transparent 70%);animation:drift2 28s ease-in-out infinite}
+  .blob.b3{width:380px;height:380px;bottom:-160px;left:35%;background:radial-gradient(circle,var(--accent3),transparent 70%);animation:drift3 32s ease-in-out infinite}
+  @keyframes drift1{0%,100%{transform:translate(0,0)}50%{transform:translate(50px,40px)}}
+  @keyframes drift2{0%,100%{transform:translate(0,0)}50%{transform:translate(-40px,50px)}}
+  @keyframes drift3{0%,100%{transform:translate(0,0)}50%{transform:translate(40px,-40px)}}
+  .rule-fx{position:absolute;inset:0;background-image:linear-gradient(var(--border) 1px,transparent 1px);background-size:100% 42px;mask-image:radial-gradient(ellipse 90% 55% at 50% 0%,#000 25%,transparent 70%);opacity:.6}
+
+  /* nav */
+  nav{position:sticky;top:0;z-index:50;backdrop-filter:blur(14px);background:rgba(250,247,241,.78);border-bottom:1px solid var(--border)}
+  nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px;letter-spacing:.2px}
+  .brand svg{width:28px;height:28px;flex:none}
+  .navlinks{display:flex;gap:28px;font-size:14px;color:var(--text-dim)}
+  .navlinks a{transition:color .2s}
+  .navlinks a:hover{color:var(--text)}
+  .nav-cta{display:flex;align-items:center;gap:14px}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:9px 16px;border-radius:9px;font-size:13.5px;font-weight:600;border:1px solid var(--border-strong);transition:.2s;white-space:nowrap;color:var(--text)}
+  .btn:hover{border-color:var(--accent2);background:var(--panel-hover)}
+  .btn.primary{background:linear-gradient(135deg,var(--accent2),var(--accent1));border:none;color:#fff;box-shadow:0 8px 24px -8px rgba(47,111,98,.4)}
+  .btn.primary:hover{filter:brightness(1.06);transform:translateY(-1px)}
+  .btn svg{width:15px;height:15px}
+
+  /* hero */
+  header.hero{position:relative;z-index:1;padding:104px 0 84px;text-align:center}
+  .eyebrow{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;border:1px solid var(--border-strong);background:var(--panel);font-size:12.5px;color:var(--text-dim);font-weight:600;letter-spacing:.3px;opacity:0;animation:fadeUp .7s .05s ease forwards}
+  .eyebrow .dot{width:6px;height:6px;border-radius:50%;background:var(--accent2);box-shadow:0 0 0 3px rgba(47,111,98,.18)}
+  h1.title{font-size:clamp(36px,5.6vw,62px);line-height:1.08;font-weight:800;letter-spacing:-1.4px;margin:22px 0 18px;opacity:0;animation:fadeUp .7s .15s ease forwards}
+  h1.title .grad{background:linear-gradient(100deg,var(--accent2),var(--accent1) 60%);-webkit-background-clip:text;background-clip:text;color:transparent;background-size:200% auto;animation:shine 7s linear infinite}
+  @keyframes shine{to{background-position:200% center}}
+  p.lede{max-width:620px;margin:0 auto;color:var(--text-dim);font-size:17px;line-height:1.65;opacity:0;animation:fadeUp .7s .25s ease forwards}
+  .hero-ctas{display:flex;gap:14px;justify-content:center;margin-top:32px;opacity:0;animation:fadeUp .7s .35s ease forwards}
+  @keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+
+  .hero-diagram{position:relative;z-index:1;max-width:760px;margin:64px auto 0;opacity:0;animation:fadeUp .8s .45s ease forwards}
+  .hero-diagram svg{width:100%;height:auto;display:block}
+
+  section{position:relative;z-index:1;padding:84px 0}
+  .section-head{max-width:620px;margin:0 auto 46px;text-align:center}
+  .section-tag{font-size:12.5px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:var(--accent2)}
+  .section-title{font-size:clamp(24px,3.2vw,34px);font-weight:800;letter-spacing:-.5px;margin:10px 0 12px}
+  .section-sub{color:var(--text-dim);font-size:15.5px;line-height:1.6}
+
+  .reveal{opacity:0;transform:translateY(22px);transition:opacity .6s ease,transform .6s ease}
+  .reveal.in{opacity:1;transform:translateY(0)}
+
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
+  .stat{background:var(--panel);padding:28px 16px;text-align:center}
+  .stat b{display:block;font-size:32px;font-weight:800;background:linear-gradient(135deg,var(--accent2),var(--accent1));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .stat span{display:block;margin-top:6px;font-size:12px;color:var(--text-dim);font-weight:600;letter-spacing:.2px}
+
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:26px;transition:transform .25s,border-color .25s,box-shadow .25s}
+  .card:hover{transform:translateY(-4px);border-color:var(--border-strong);box-shadow:0 16px 32px -20px rgba(28,24,16,.18)}
+  .card .icon{width:42px;height:42px;border-radius:11px;display:flex;align-items:center;justify-content:center;margin-bottom:16px}
+  .card .icon svg{width:22px;height:22px}
+  .card h3{margin:0 0 8px;font-size:16px;font-weight:700}
+  .card p{margin:0;color:var(--text-dim);font-size:14px;line-height:1.6}
+  .ic-green{background:rgba(47,111,98,.12);color:var(--accent2)}
+  .ic-amber{background:rgba(200,134,58,.14);color:var(--accent1)}
+  .ic-indigo{background:rgba(74,95,209,.12);color:var(--accent3)}
+
+  .chipcloud{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;max-width:880px;margin:0 auto}
+  .chip{border:1px solid var(--border);background:var(--panel);padding:8px 14px;border-radius:999px;font-size:13px;color:var(--text-dim);font-weight:600;transition:.2s}
+  .chip:hover{border-color:var(--accent2);color:var(--text);transform:translateY(-2px)}
+
+  .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .mode{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:24px}
+  .mode h4{margin:0 0 10px;font-size:14.5px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .mode h4 svg{width:16px;height:16px;color:var(--accent2)}
+  .mode pre{margin:0;background:var(--bg-alt);border-radius:8px;padding:12px 14px;font-size:12px;overflow-x:auto;color:var(--text-dim);line-height:1.6}
+
+  footer{position:relative;z-index:1;border-top:1px solid var(--border);padding:44px 0;text-align:center;color:var(--text-dimmer);font-size:13px}
+  footer a{color:var(--text-dim);font-weight:600}
+  footer a:hover{color:var(--text)}
+  .foot-links{display:flex;gap:22px;justify-content:center;margin-bottom:16px;font-size:13.5px}
+
+  @media(max-width:860px){
+    .navlinks{display:none}
+    .grid{grid-template-columns:1fr 1fr}
+    .modes{grid-template-columns:1fr}
+    .stats{grid-template-columns:1fr 1fr}
+  }
+  @media(max-width:560px){
+    .grid{grid-template-columns:1fr}
+    .stats{grid-template-columns:1fr 1fr}
+    .hero-ctas{flex-direction:column;align-items:stretch}
+  }
+</style>
+</head>
+<body>
+
+<div class="bg-fx">
+  <div class="rule-fx"></div>
+  <div class="blob b1"></div>
+  <div class="blob b2"></div>
+  <div class="blob b3"></div>
+</div>
+
+<nav>
+  <div class="wrap">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" fill="none"><defs><linearGradient id="navg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f6f62"/><stop offset="1" stop-color="#c8863a"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#navg)"/><path d="M8 9h5.5a2.5 2.5 0 0 1 2.5 2.5V23a2 2 0 0 0-2-2H8V9Zm16 0h-5.5A2.5 2.5 0 0 0 16 11.5V23a2 2 0 0 1 2-2h6V9Z" fill="#fff"/></svg>
+      Library Backend
+    </div>
+    <div class="navlinks">
+      <a href="#features">Features</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#modes">Interfaces</a>
+      <a href="#stack">Stack</a>
+    </div>
+    <div class="nav-cta">
+      <a class="btn" href="./README.md">Docs</a>
+      <a class="btn primary" href="https://github.com/hoangsonww/Library-Management-Backend" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub
+      </a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <span class="eyebrow"><span class="dot"></span> Go · REST · CLI · REPL</span>
+    <h1 class="title">A library backend,<br><span class="grad">built properly.</span></h1>
+    <p class="lede">Authors, books with real per-title copy counts, borrowers, and transactional checkout/return — a small, layered Go service with real validation, JWT-protected writes, and full test coverage. No ORM, no magic.</p>
+    <div class="hero-ctas">
+      <a class="btn primary" href="https://github.com/hoangsonww/Library-Management-Backend" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        Star on GitHub
+      </a>
+      <a class="btn" href="./ARCHITECTURE.md">
+        View architecture
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3l5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </a>
+    </div>
+
+    <div class="hero-diagram">
+      <svg viewBox="0 0 760 220" fill="none">
+        <g font-family="inherit" font-weight="700">
+          <rect x="20" y="16" width="720" height="40" rx="9" fill="#fff" stroke="#4a5fd1"/>
+          <text x="380" y="41" fill="#211d15" text-anchor="middle" font-size="13">HTTP · CLI · REPL</text>
+
+          <rect x="120" y="86" width="520" height="40" rx="9" fill="#fff" stroke="#2f6f62"/>
+          <text x="380" y="111" fill="#211d15" text-anchor="middle" font-size="13">handler → service (business rules)</text>
+
+          <rect x="180" y="156" width="400" height="40" rx="9" fill="#fff" stroke="#c8863a"/>
+          <text x="380" y="181" fill="#211d15" text-anchor="middle" font-size="13">repository → SQLite</text>
+        </g>
+        <g stroke-width="1.6">
+          <path id="lp1" d="M380 56 V86" stroke="#e3ddcf"/>
+          <path id="lp2" d="M380 126 V156" stroke="#e3ddcf"/>
+        </g>
+        <g fill="none" stroke-linecap="round">
+          <use href="#lp1" stroke="#4a5fd1" stroke-width="2" stroke-dasharray="6 8" class="flowline"/>
+          <use href="#lp2" stroke="#2f6f62" stroke-width="2" stroke-dasharray="6 8" class="flowline"/>
+        </g>
+      </svg>
+    </div>
+  </div>
+</header>
+
+<section id="stats" class="reveal">
+  <div class="wrap">
+    <div class="stats">
+      <div class="stat"><b data-count="4">0</b><span>Domain entities</span></div>
+      <div class="stat"><b data-count="3">0</b><span>Interfaces: HTTP/CLI/REPL</span></div>
+      <div class="stat"><b data-count="79">0</b><span>% test coverage</span></div>
+      <div class="stat"><b data-count="0">0</b><span>Lint issues</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <div class="section-tag">Features</div>
+      <h2 class="section-title">Small on purpose, correct throughout</h2>
+      <p class="section-sub">Every layer does exactly one job — nothing borrowed from a framework it doesn't need.</p>
+    </div>
+    <div class="grid">
+      <div class="card reveal">
+        <div class="icon ic-green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="4" rx="1"/><rect x="4" y="10" width="16" height="4" rx="1"/><rect x="4" y="16" width="16" height="4" rx="1"/></svg></div>
+        <h3>Real layering</h3>
+        <p>handler → service → repository, each with its own tests. No handler ever touches SQL; no service ever touches the network.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon ic-amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M8 8V6a4 4 0 0 1 8 0v2"/></svg></div>
+        <h3>JWT-protected writes</h3>
+        <p>Every GET is public — a catalog is meant to be browsed. Every POST/PUT/DELETE requires a bearer token, checked by dedicated middleware.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon ic-indigo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="8"/></svg></div>
+        <h3>Real copy counts</h3>
+        <p>Books track total and available copies, not a single boolean — a race-safe `UPDATE ... WHERE available_copies > 0` guards every checkout.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon ic-green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M4 12h10M4 17h7"/></svg></div>
+        <h3>Validated at the door</h3>
+        <p>Request DTOs are separate from domain models and struct-tag validated — mass assignment into DB models is structurally impossible.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon ic-amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 17l6-6-6-6" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 19h8" stroke-linecap="round"/></svg></div>
+        <h3>HTTP, CLI &amp; REPL</h3>
+        <p>The same binary is a server, a one-shot CLI, and an interactive shell — all three talk to the REST API the same way.</p>
+      </div>
+      <div class="card reveal">
+        <div class="icon ic-indigo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M9 12l2 2 4-4"/></svg></div>
+        <h3>Tested at every layer</h3>
+        <p>Real in-memory SQLite, not mocks — repository, service, and full HTTP-through-middleware handler tests, race-checked.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="modes">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <div class="section-tag">Interfaces</div>
+      <h2 class="section-title">One binary, three ways in</h2>
+      <p class="section-sub">No arguments runs the server. A subcommand makes it a CLI or REPL client of that same API.</p>
+    </div>
+    <div class="modes reveal">
+      <div class="mode">
+        <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/></svg>HTTP server</h4>
+        <pre>go run ./cmd/api</pre>
+      </div>
+      <div class="mode">
+        <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-6-6-6M12 19h8"/></svg>CLI</h4>
+        <pre>go run ./cmd/api books list</pre>
+      </div>
+      <div class="mode">
+        <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>REPL</h4>
+        <pre>go run ./cmd/api repl
+library&gt; books list</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="stack">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <div class="section-tag">Tech stack</div>
+      <h2 class="section-title">Standard library first</h2>
+    </div>
+    <div class="chipcloud reveal">
+      <span class="chip">net/http</span><span class="chip">Go 1.22+ ServeMux</span><span class="chip">database/sql</span><span class="chip">SQLite</span><span class="chip">modernc.org/sqlite</span><span class="chip">JWT</span><span class="chip">bcrypt</span><span class="chip">go-playground/validator</span><span class="chip">log/slog</span><span class="chip">Cobra CLI</span><span class="chip">OpenAPI 3.0.3</span><span class="chip">Docker</span><span class="chip">Docker Compose</span><span class="chip">GitHub Actions</span><span class="chip">golangci-lint</span><span class="chip">Trivy</span>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="foot-links">
+      <a href="./README.md">Documentation</a>
+      <a href="./ARCHITECTURE.md">Architecture</a>
+      <a href="./openapi.yaml">OpenAPI spec</a>
+      <a href="https://github.com/hoangsonww/Library-Management-Backend" target="_blank" rel="noopener">GitHub</a>
+    </div>
+    <div>MIT Licensed · Built by <a href="https://github.com/hoangsonww" target="_blank" rel="noopener">hoangsonww</a></div>
+  </div>
+</footer>
+
+<style>
+  .flowline{animation:dash 1.6s linear infinite}
+  @keyframes dash{to{stroke-dashoffset:-28}}
+</style>
+<script>
+  var reveals = document.querySelectorAll('.reveal');
+  var io = new IntersectionObserver(function(entries){
+    entries.forEach(function(e){
+      if(e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target); }
+    });
+  }, {threshold:.14});
+  reveals.forEach(function(el){ io.observe(el); });
+
+  var counted = false;
+  var statsSection = document.getElementById('stats');
+  var statIO = new IntersectionObserver(function(entries){
+    entries.forEach(function(e){
+      if(e.isIntersecting && !counted){
+        counted = true;
+        document.querySelectorAll('.stat b').forEach(function(el){
+          var target = parseInt(el.getAttribute('data-count'), 10);
+          var dur = 900;
+          var t0 = performance.now();
+          function step(t){
+            var p = Math.min(1, (t - t0) / dur);
+            el.textContent = Math.round(target * (1 - Math.pow(1 - p, 3)));
+            if(p < 1) requestAnimationFrame(step);
+          }
+          requestAnimationFrame(step);
+        });
+      }
+    });
+  }, {threshold:.4});
+  if(statsSection) statIO.observe(statsSection);
+</script>
+</body>
+</html>

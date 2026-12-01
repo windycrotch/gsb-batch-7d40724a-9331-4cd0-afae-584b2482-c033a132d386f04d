@@ -1,0 +1,33 @@
+meta {
+  name: Create Author
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/v1/authors
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "name": "Frank Herbert",
+    "bio": "American science fiction author, best known for Dune."
+  }
+}
+
+script:post-response {
+  const body = res.getBody();
+  bru.setVar("authorId", String(body.data.id));
+}
+
+tests {
+  const body = res.getBody();
+  test("status 201", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("has id", function() {
+    expect(body.data.id).to.be.a("number");
+  });
+}
