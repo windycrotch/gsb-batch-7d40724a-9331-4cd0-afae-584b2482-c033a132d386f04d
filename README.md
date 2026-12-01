@@ -36,6 +36,8 @@ By default, the agent is configured to treat the three private IP ranges specifi
 
 By default, the agent is configured to reload its configuration from the `/etc/config/` directory in its container every 60 seconds.
 
+Each reload is an all-or-nothing sync round. The agent first reads and merges every config fragment into one complete configuration, then replaces the IPv4 and IPv6 chains together. If the config directory is briefly unreadable, a fragment is missing or half-written, the merged configuration is invalid (for example an illegal CIDR or more than 64 non-masquerade CIDRs), or a rule apply fails, the whole round is skipped: the node keeps the rules from the previous successful round and the same configuration is retried on the next resync interval. A failed rule apply is rolled back so the node is never left with one IP family on the new rules and the other on the old rules. On receiving `SIGTERM` or `SIGINT`, the agent stops scheduling further rounds and lets any round in progress finish before exiting.
+
 The agent configuration file should be written in yaml or json syntax, and may contain three optional keys:
 - `nonMasqueradeCIDRs []string`: A list strings in CIDR notation that specify the non-masquerade ranges.
 - `masqLinkLocal bool`: Whether to masquerade traffic to `169.254.0.0/16`. False by default.

@@ -24,6 +24,7 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -44,6 +45,11 @@ const (
 	configPath = "/etc/config/"
 	// config files in this path must start with this to be read
 	configFilePrefix = "ip-masq"
+
+	// maxNonMasqueradeCIDRs limits the size of the fully merged
+	// non-masquerade CIDR list (excluding link-local) to protect against
+	// really bad mistakes.
+	maxNonMasqueradeCIDRs = 64
 )
 
 var (
@@ -115,9 +121,44 @@ func DefaultMasqConfig() *MasqConfig {
 
 // MasqDaemon object
 type MasqDaemon struct {
+	// config is the configuration used by the rules that were last
+	// successfully applied to the node. It is only replaced after a whole
+	// sync round (config load + IPv4/IPv6 rule apply) has succeeded, so a
+	// failed round always leaves both this field and the node rules in the
+	// state of the previous successful round.
 	config    *MasqConfig
 	iptables  utiliptables.Interface
 	ip6tables utiliptables.Interface
+
+	// fs is used to read the config fragments. It defaults to the local
+	// filesystem and can be replaced in tests.
+	fs fakefs.FileSystem
+
+	// ipv6 reports whether IPv6 rule management is enabled for this daemon.
+	// It is captured from the --enable-ipv6 flag at construction and never
+	// changes afterwards, making concurrent sync rounds race-free.
+	ipv6 bool
+
+	// resyncPeriod is how long the daemon waits between sync rounds.
+	resyncPeriod time.Duration
+
+	// syncMu serializes sync rounds, whether scheduled or triggered
+	// concurrently, so two rounds can never interleave writes to a chain.
+	syncMu sync.Mutex
+
+	// lastGoodV4/lastGoodV6 hold the iptables-restore payloads of the most
+	// recently successful rule apply for each IP family. They are re-applied
+	// to roll back a failed round, and nil until the first success.
+	lastGoodV4 []byte
+	lastGoodV6 []byte
+	initialV4  []byte
+	initialV6  []byte
+	snapshotMu sync.Mutex
+	lastGoodMu sync.RWMutex
+
+	// roundsStarted counts sync rounds the scheduler has begun. It is only
+	// observability for tests and diagnostics.
+	roundsStarted int64
 }
 
 // NewMasqDaemon returns a MasqDaemon with default values, including an initialized utiliptables.Interface
@@ -128,9 +169,12 @@ func NewMasqDaemon(c *MasqConfig) *MasqDaemon {
 	iptables := utiliptables.New(utiliptables.ProtocolIPv4)
 	ip6tables := utiliptables.New(utiliptables.ProtocolIPv6)
 	return &MasqDaemon{
-		config:    c,
-		iptables:  iptables,
-		ip6tables: ip6tables,
+		config:       c,
+		iptables:     iptables,
+		ip6tables:    ip6tables,
+		fs:           fakefs.DefaultFS{},
+		ipv6:         *enableIPv6,
+		resyncPeriod: time.Duration(*resyncInterval) * time.Second,
 	}
 }
 
@@ -153,37 +197,6 @@ func main() {
 	if err != nil {
 		klog.Fatalf("the daemon encountered an error: %v", err)
 	}
-}
-
-// Run ...
-func (m *MasqDaemon) Run() error {
-	// Periodically resync to reconfigure or heal from any rule decay
-	for {
-		// resync config
-		err := m.osSyncConfig()
-		if err != nil {
-			return fmt.Errorf("error syncing configuration: %w", err)
-		}
-		// resync rules
-		err = m.syncMasqRules()
-		if err != nil {
-			return fmt.Errorf("error syncing masquerade rules: %w", err)
-		}
-		// resync ipv6 rules
-		err = m.syncMasqRulesIPv6()
-		if err != nil {
-			return fmt.Errorf("error syncing masquerade rules for ipv6: %w", err)
-		}
-
-		time.Sleep(time.Duration(*resyncInterval) * time.Second)
-	}
-}
-
-func (m *MasqDaemon) osSyncConfig() error {
-	// the fakefs.FileSystem interface allows us to mock the fs from tests
-	// fakefs.DefaultFS implements fakefs.FileSystem using os.Stat and io/ioutil.ReadFile
-	var fs fakefs.FileSystem = fakefs.DefaultFS{}
-	return m.syncConfig(fs)
 }
 
 // Syncs the config to the file at ConfigPath, or uses defaults if the file could not be found
@@ -212,23 +225,12 @@ func (m *MasqDaemon) syncConfig(fs fakefs.FileSystem) error {
 				return fmt.Errorf("failed to read config file %q, error: %w", file.Name(), err)
 			}
 
-			json, err := utilyaml.ToJSON(yaml)
+			newConfig, err := parseConfigFragment(file.Name(), yaml)
 			if err != nil {
-				return fmt.Errorf("failed to convert config file %q to JSON, error: %w", file.Name(), err)
+				return err
 			}
 
-			var newConfig MasqConfig
-			err = utiljson.Unmarshal(json, &newConfig)
-			if err != nil {
-				return fmt.Errorf("failed to unmarshal config file %q, error: %w", file.Name(), err)
-			}
-
-			err = newConfig.validate()
-			if err != nil {
-				return fmt.Errorf("config file %q is invalid: %w", file.Name(), err)
-			}
-
-			c.merge(&newConfig)
+			c.merge(newConfig)
 
 			configAdded = true
 		}
@@ -240,17 +242,46 @@ func (m *MasqDaemon) syncConfig(fs fakefs.FileSystem) error {
 		klog.V(2).Infof("no valid config files found at %q, using default values", configPath)
 	}
 
+	// The per-fragment check in validate caps each individual fragment; the
+	// merged result can still exceed the limit when many fragments are
+	// combined. A round whose merged configuration is over the limit must
+	// fail wholesale rather than being partially applied, so enforce the
+	// cap on the complete merged configuration as well.
+	if n := len(c.NonMasqueradeCIDRs); n > maxNonMasqueradeCIDRs {
+		return fmt.Errorf("the daemon can only accept up to %d CIDRs (excluding link-local) after merging the config fragments, but got %d CIDRs (excluding link local)", maxNonMasqueradeCIDRs, n)
+	}
+
 	// apply new config
 	m.config = c
 
 	return nil
 }
 
+// parseConfigFragment converts one YAML or JSON config fragment into a
+// validated MasqConfig. The error wording matches the historical
+// syncConfig errors so existing behavior and tests are preserved.
+func parseConfigFragment(name string, raw []byte) (*MasqConfig, error) {
+	json, err := utilyaml.ToJSON(raw)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert config file %q to JSON, error: %w", name, err)
+	}
+
+	var newConfig MasqConfig
+	if err := utiljson.Unmarshal(json, &newConfig); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal config file %q, error: %w", name, err)
+	}
+
+	if err := newConfig.validate(); err != nil {
+		return nil, fmt.Errorf("config file %q is invalid: %w", name, err)
+	}
+	return &newConfig, nil
+}
+
 func (c *MasqConfig) validate() error {
-	// limit to 64 CIDRs (excluding link-local) to protect against really bad mistakes
+	// limit to maxNonMasqueradeCIDRs CIDRs (excluding link-local) to protect against really bad mistakes
 	n := len(c.NonMasqueradeCIDRs)
-	if n > 64 {
-		return fmt.Errorf("the daemon can only accept up to 64 CIDRs (excluding link-local), but got %d CIDRs (excluding link local)", n)
+	if n > maxNonMasqueradeCIDRs {
+		return fmt.Errorf("the daemon can only accept up to %d CIDRs (excluding link-local), but got %d CIDRs (excluding link local)", maxNonMasqueradeCIDRs, n)
 	}
 	// check CIDRs are valid
 	for _, cidr := range c.NonMasqueradeCIDRs {
@@ -312,31 +343,22 @@ func validateCIDR(cidr string) error {
 	return nil
 }
 
-func (m *MasqDaemon) syncMasqRules() error {
-	// make sure our custom chain for non-masquerade exists
-	_, err := m.iptables.EnsureChain(utiliptables.TableNAT, masqChain)
-	if err != nil {
-		return err
-	}
-
-	// ensure that any non-local in POSTROUTING jumps to masqChain
-	err = m.ensurePostroutingJump()
-	if err != nil {
-		return err
-	}
-
+// buildMasqRulesIPv4 renders the iptables-restore payload for the IPv4
+// non-masquerade chain from the given config. It performs no I/O, so a
+// render failure can never leave the node partially updated.
+func buildMasqRulesIPv4(config *MasqConfig) []byte {
 	// build up lines to pass to iptables-restore
 	lines := bytes.NewBuffer(nil)
 	writeLine(lines, "*nat")
 	writeLine(lines, utiliptables.MakeChainLine(masqChain)) // effectively flushes masqChain atomically with rule restore
 
 	// link-local CIDR is always non-masquerade
-	if !m.config.MasqLinkLocal {
+	if !config.MasqLinkLocal {
 		writeNonMasqRule(lines, linkLocalCIDR)
 	}
 
 	// non-masquerade for user-provided CIDRs
-	for _, cidr := range m.config.NonMasqueradeCIDRs {
+	for _, cidr := range config.NonMasqueradeCIDRs {
 		if !isIPv6CIDR(cidr) {
 			writeNonMasqRule(lines, cidr)
 		}
@@ -346,55 +368,74 @@ func (m *MasqDaemon) syncMasqRules() error {
 	writeMasqRule(lines)
 
 	writeLine(lines, "COMMIT")
+	return lines.Bytes()
+}
 
-	err = m.iptables.RestoreAll(lines.Bytes(), utiliptables.NoFlushTables, utiliptables.NoRestoreCounters)
-	if err != nil {
+// applyMasqRulesIPv4 makes sure the IPv4 chain and POSTROUTING jump exist and
+// atomically replaces the chain contents with the rendered payload.
+func (m *MasqDaemon) applyMasqRulesIPv4(payload []byte) error {
+	// make sure our custom chain for non-masquerade exists
+	if _, err := m.iptables.EnsureChain(utiliptables.TableNAT, masqChain); err != nil {
 		return err
 	}
-	return nil
+
+	// ensure that any non-local in POSTROUTING jumps to masqChain
+	if err := m.ensurePostroutingJump(); err != nil {
+		return err
+	}
+
+	return m.iptables.RestoreAll(payload, utiliptables.NoFlushTables, utiliptables.NoRestoreCounters)
+}
+
+func (m *MasqDaemon) syncMasqRules() error {
+	return m.applyMasqRulesIPv4(buildMasqRulesIPv4(m.config))
+}
+
+// buildMasqRulesIPv6 renders the ip6tables-restore payload for the IPv6
+// non-masquerade chain from the given config. It performs no I/O.
+func buildMasqRulesIPv6(config *MasqConfig) []byte {
+	// build up lines to pass to ip6tables-restore
+	lines6 := bytes.NewBuffer(nil)
+	writeLine(lines6, "*nat")
+	writeLine(lines6, utiliptables.MakeChainLine(masqChain)) // effectively flushes masqChain atomically with rule restore
+
+	// link-local IPv6 CIDR is non-masquerade by default
+	if !config.MasqLinkLocalIPv6 {
+		writeNonMasqRule(lines6, linkLocalCIDRIPv6)
+	}
+
+	for _, cidr := range config.NonMasqueradeCIDRs {
+		if isIPv6CIDR(cidr) {
+			writeNonMasqRule(lines6, cidr)
+		}
+	}
+
+	// masquerade all other traffic that is not bound for a --dst-type LOCAL destination
+	writeMasqRule(lines6)
+
+	writeLine(lines6, "COMMIT")
+	return lines6.Bytes()
+}
+
+// applyMasqRulesIPv6 makes sure the IPv6 chain and POSTROUTING jump exist and
+// atomically replaces the chain contents with the rendered payload.
+func (m *MasqDaemon) applyMasqRulesIPv6(payload []byte) error {
+	// make sure our custom chain for ipv6 non-masquerade exists
+	if _, err := m.ip6tables.EnsureChain(utiliptables.TableNAT, masqChain); err != nil {
+		return err
+	}
+	// ensure that any non-local in POSTROUTING jumps to masqChain
+	if err := m.ensurePostroutingJumpIPv6(); err != nil {
+		return err
+	}
+	return m.ip6tables.RestoreAll(payload, utiliptables.NoFlushTables, utiliptables.NoRestoreCounters)
 }
 
 func (m *MasqDaemon) syncMasqRulesIPv6() error {
-	isIPv6Enabled := *enableIPv6
-
-	if isIPv6Enabled {
-		// make sure our custom chain for ipv6 non-masquerade exists
-		_, err := m.ip6tables.EnsureChain(utiliptables.TableNAT, masqChain)
-		if err != nil {
-			return err
-		}
-		// ensure that any non-local in POSTROUTING jumps to masqChain
-		err = m.ensurePostroutingJumpIPv6()
-		if err != nil {
-			return err
-		}
-		// build up lines to pass to ip6tables-restore
-		lines6 := bytes.NewBuffer(nil)
-		writeLine(lines6, "*nat")
-		writeLine(lines6, utiliptables.MakeChainLine(masqChain)) // effectively flushes masqChain atomically with rule restore
-
-		// link-local IPv6 CIDR is non-masquerade by default
-		if !m.config.MasqLinkLocalIPv6 {
-			writeNonMasqRule(lines6, linkLocalCIDRIPv6)
-		}
-
-		for _, cidr := range m.config.NonMasqueradeCIDRs {
-			if isIPv6CIDR(cidr) {
-				writeNonMasqRule(lines6, cidr)
-			}
-		}
-
-		// masquerade all other traffic that is not bound for a --dst-type LOCAL destination
-		writeMasqRule(lines6)
-
-		writeLine(lines6, "COMMIT")
-
-		err = m.ip6tables.RestoreAll(lines6.Bytes(), utiliptables.NoFlushTables, utiliptables.NoRestoreCounters)
-		if err != nil {
-			return err
-		}
+	if !*enableIPv6 {
+		return nil
 	}
-	return nil
+	return m.applyMasqRulesIPv6(buildMasqRulesIPv6(m.config))
 }
 
 // NOTE(mtaufen): iptables requires names to be <= 28 characters, and somehow prepending "-m comment --comment " to this string makes it think this condition is violated
