@@ -131,4 +131,15 @@ func main() {
 			log.Printf("Forced close failed: %v", closeErr)
 		}
 	}
+
+	// Shutdown stops accepting new connections and lets in-flight requests finish within
+	// shutdownContext. Reuse that same context for the explicit append wait so accepted appends get
+	// exactly the remaining shutdown budget (not a second, fresh timeout). Each append runs in its
+	// own transaction, so anything still running when the budget expires is rolled back: no half
+	// batch remains and no write lands after this point.
+	if remaining := api.WaitForAppends(shutdownContext); remaining > 0 {
+		log.Printf("Shutdown timeout elapsed with %d append request(s) still running; their batches were rolled back", remaining)
+	} else {
+		log.Printf("All in-flight append requests completed during shutdown")
+	}
 }

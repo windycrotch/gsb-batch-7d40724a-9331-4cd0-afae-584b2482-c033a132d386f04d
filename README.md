@@ -165,6 +165,14 @@ curl -sS -X POST 'http://localhost:8080/api/query' \
 
 Streams NDJSON data over HTTP/2. Each line is a `RowMessage` with a `rv` (row values) array. Use the Go client for streaming large datasets.
 
+Each append request is atomic and has a definite completion status in the JSON response:
+
+- `status: "committed"` (HTTP 200): the whole batch committed; `rowsAppended` is the exact number of rows now in the table. Do not retry.
+- `status: "not_committed"` (HTTP 4xx/5xx, `retryable: true`): the entire batch was rolled back and no row is visible — including rows that were flushed before the failure. This covers malformed rows, scanner-buffer overflow, column-count mismatch and client cancellation. The whole request is safe to resend from row 0.
+- `status: "committed_partial"` (HTTP 5xx, `retryable: true`): `rowsAppended` rows are already durable even though the request failed. A retry must skip the first `rowsAppended` rows of the batch to avoid duplicates; the Go client exposes this as `AppendResponse.RetryBoundary()`.
+
+Because the whole request runs in one DuckDB transaction, an oversized line, a bad row or a disconnect can never leave a partial batch visible: either all rows commit together or none do. While the service is draining, `/ready` returns 503 immediately and new append requests are rejected with a retryable `not_committed` response; appends already admitted finish within the shutdown timeout or are rolled back, and no write lands after shutdown completes.
+
 ## Configuration
 
 - `PORT`: Server port (default: `8080`)

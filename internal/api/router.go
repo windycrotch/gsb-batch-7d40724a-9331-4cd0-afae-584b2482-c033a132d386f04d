@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"sync/atomic"
 
 	jsoniter "github.com/json-iterator/go"
 
@@ -15,15 +14,10 @@ import (
 )
 
 var json = jsoniter.ConfigCompatibleWithStandardLibrary
-var draining atomic.Bool
 
 // maxRequestBodyBytes caps JSON request bodies for /api/query and /api/execute.
 // Tunable via DUCKTAPE_MAX_REQUEST_BODY_BYTES.
 var maxRequestBodyBytes = envIntDefault("DUCKTAPE_MAX_REQUEST_BODY_BYTES", 16*1024*1024)
-
-func SetDraining(v bool) {
-	draining.Store(v)
-}
 
 func RegisterHealthCheckRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -32,8 +26,11 @@ func RegisterHealthCheckRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
-		if draining.Load() {
-			http.Error(w, "draining", http.StatusServiceUnavailable)
+		if IsDraining() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			body, _ := json.Marshal(map[string]string{"status": "draining"})
+			w.Write(body)
 			return
 		}
 
@@ -94,6 +91,22 @@ func handleInternalServerErrorJSON[T any](w http.ResponseWriter, response T, err
 	slog.Error("returning internal server error", slog.Any("error", err))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusInternalServerError)
+
+	body, marshalErr := json.Marshal(response)
+	if marshalErr != nil {
+		w.Write([]byte(err.Error()))
+		return
+	}
+	w.Write(body)
+}
+
+// handleServiceUnavailableJSON answers with 503 while the service is draining. The response keeps
+// the AppendResponse shape so append clients can decode their regular completion contract and see
+// a retryable, fully-uncommitted failure.
+func handleServiceUnavailableJSON[T any](w http.ResponseWriter, response T, err error) {
+	slog.Warn("rejecting request while draining", slog.Any("error", err))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
 
 	body, marshalErr := json.Marshal(response)
 	if marshalErr != nil {
