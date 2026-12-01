@@ -679,6 +679,170 @@ func TestMCPServer_ToolCatalog_MCPBackendMode_IndependentSessions(t *testing.T) 
 	require.Equal(t, int32(callers), initializeCalls.Load())
 }
 
+// newToggleableBackendServer は health に応じて 200/500 を返すバックエンド。
+// 「上流が一時的に落ちてから復旧する」状況を作る。
+func newToggleableBackendServer(
+	t *testing.T,
+) (*httptest.Server, *atomic.Bool, *atomic.Int32) {
+	t.Helper()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "backend", Version: "0.0.1"}, nil)
+	srv.AddTool(
+		&mcp.Tool{
+			Name:        "ping",
+			Description: "ping the backend",
+			InputSchema: map[string]any{"type": "object"},
+		},
+		func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil
+		},
+	)
+	handler := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return srv },
+		&mcp.StreamableHTTPOptions{Stateless: true},
+	)
+	healthy := &atomic.Bool{}
+	healthy.Store(true)
+	calls := &atomic.Int32{}
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if !healthy.Load() {
+			http.Error(w, "backend down", http.StatusInternalServerError)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(httpSrv.Close)
+	return httpSrv, healthy, calls
+}
+
+// TestMCPServer_ToolCatalog_MCPBackendMode_RecoversAfterTransientFailure は、
+// 一度の上流失敗が以後のカタログ照会を恒久的に失敗させず、復旧後の次の照会が
+// 成功することを確認する。
+func TestMCPServer_ToolCatalog_MCPBackendMode_RecoversAfterTransientFailure(t *testing.T) {
+	t.Setenv("TEST", "true")
+	httpSrv, healthy, _ := newToggleableBackendServer(t)
+	s := newSingleBackendMCPServer(t, httpSrv.URL)
+
+	healthy.Store(false)
+	_, err := s.ToolCatalog(t.Context(), "backend")
+	require.Error(t, err)
+
+	healthy.Store(true)
+	tools, err := s.ToolCatalog(t.Context(), "backend")
+	require.NoError(t, err)
+	require.Equal(t, []ToolInfo{{Name: "ping", Description: "ping the backend"}}, tools)
+}
+
+// TestMCPServer_ToolCatalog_MCPBackendMode_ConcurrentQueriesIsolated は、並行の
+// カタログ照会が互いの結果を汚さず、1 回の失敗が後の照会を巻き添えにしないこと
+// を確認する。健全時の並行照会はすべて同じ 1 ツールを返し、不健全時の並行照会は
+// すべてエラーで、部分的な成功結果を返さない。復旧後の照会は成功する。
+func TestMCPServer_ToolCatalog_MCPBackendMode_ConcurrentQueriesIsolated(t *testing.T) {
+	t.Setenv("TEST", "true")
+	httpSrv, healthy, _ := newToggleableBackendServer(t)
+	s := newSingleBackendMCPServer(t, httpSrv.URL)
+
+	// 健全時: 全員成功し、同じ完全な一覧を見る。
+	const callers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for range callers {
+		wg.Go(func() {
+			tools, err := s.ToolCatalog(t.Context(), "backend")
+			if err == nil && (len(tools) != 1 || tools[0].Name != "ping") {
+				err = fmt.Errorf("unexpected catalog on a successful query: %v", tools)
+			}
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	// 不健全時: 全員エラーで、結果を返さない。
+	healthy.Store(false)
+	errs = make(chan error, callers)
+	for range callers {
+		wg.Go(func() {
+			tools, err := s.ToolCatalog(t.Context(), "backend")
+			if err == nil {
+				err = fmt.Errorf("expected an error while the backend is down, got %v", tools)
+			}
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.Error(t, err)
+	}
+
+	// 復旧すれば次の照会は成功する（一度の失敗で永久に失敗しない）。
+	healthy.Store(true)
+	tools, err := s.ToolCatalog(t.Context(), "backend")
+	require.NoError(t, err)
+	require.Equal(t, []ToolInfo{{Name: "ping", Description: "ping the backend"}}, tools)
+}
+
+// TestMCPServer_ToolCatalog_MCPBackendMode_NoUpstreamAfterClose は、Close が戻った
+// 後に発行されたカタログ照会が上流へ新たなリクエストを送らないことを確認する。
+func TestMCPServer_ToolCatalog_MCPBackendMode_NoUpstreamAfterClose(t *testing.T) {
+	t.Setenv("TEST", "true")
+	httpSrv, healthy, calls := newToggleableBackendServer(t)
+	healthy.Store(true)
+	s := newSingleBackendMCPServer(t, httpSrv.URL)
+
+	// 一度成功させてから Close する。
+	_, err := s.ToolCatalog(t.Context(), "backend")
+	require.NoError(t, err)
+	s.Close()
+	before := calls.Load()
+
+	for range 5 {
+		_, err := s.ToolCatalog(t.Context(), "backend")
+		require.Error(t, err)
+	}
+	require.Equal(t, before, calls.Load(),
+		"no upstream request should start after Close")
+}
+
+func TestMCPServer_ToolCatalog_MCPBackendMode_CloseCancelsInFlight(t *testing.T) {
+	t.Setenv("TEST", "true")
+	httpSrv, requestCalls, release := newGatedBackendServer(t, false)
+	s := newSingleBackendMCPServer(t, httpSrv.URL)
+
+	queryErr := make(chan error, 1)
+	go func() {
+		_, err := s.ToolCatalog(context.Background(), "backend")
+		queryErr <- err
+	}()
+	// 上流へのリクエストが実際に始まり、応答待ちで止まってから Close する。
+	require.Eventually(t, func() bool { return requestCalls.Load() >= 1 },
+		5*time.Second, 5*time.Millisecond, "the catalog query should reach the backend")
+
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on the in-flight catalog query")
+	}
+
+	// 照会は Close 後すぐに失敗して返る（上流の解放を待たない）。
+	select {
+	case err := <-queryErr:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight catalog query was not cancelled by Close")
+	}
+	release()
+}
+
 // newGatedBackendServer は release が呼ばれるまで全リクエストをブロックするバックエンドを返す。
 // failOnRelease の場合、解放後のリクエストは HTTP 500 で失敗する。
 func newGatedBackendServer(

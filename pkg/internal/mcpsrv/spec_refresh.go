@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -20,9 +21,18 @@ import (
 
 // openAPIServerState は OpenAPI モードのサーバーについて、現在 srv に登録されている
 // ツールとその元になった spec を記録する。
+//
+// 各フィールドは MCPServer.mu が守る（rejectedHash は例外で、こちらも MCPServer.mu）。
+// 例外は listMu で、これは srv のツール集合と toolInfos の入れ替えを tools/list と
+// 排他するために別に持つ。
 type openAPIServerState struct {
-	srv       *mcp.Server
-	cfg       *config.Server
+	srv *mcp.Server
+	cfg *config.Server
+	// listMu は srv のツール集合と toolInfos の入れ替えを tools/list と排他する。
+	// リフレッシュは書き込みロックの下で「新しいツールの登録」と「古いツールの
+	// 削除」をまとめて行い、tools/list は読み取りロックの下で SDK の一覧を読む。
+	// これにより、ある tools/list が新ツールと旧ツールの混ざった集合を返すことがない。
+	listMu    sync.RWMutex
 	toolInfos []ToolInfo
 	specHash  string
 	// spec は toolInfos の元になった OpenAPI 3.x ドキュメントで、リフレッシュ時の
@@ -55,11 +65,36 @@ func toolOperations(register *MCPToolRegistry) map[string]string {
 	return ops
 }
 
+// newToolListStabilityMiddleware は OpenAPI モードのサーバーの tools/list を、
+// spec リフレッシュのツール入れ替えと排他するミドルウェアを返す。
+//
+// リフレッシュは新ツールの AddTool と旧ツールの RemoveTools を state.listMu の
+// 書き込みロックの下でまとめて行う。SDK の tools/list ハンドラは自分のロックしか
+// 取らないため、このミドルウェアが無いと AddTool と RemoveTools の間に割り込み、
+// 新ツールと旧ツールが混ざった集合（半新半旧）が返り得る。読み取りロックの下で
+// ハンドラを実行することで、応答は常にどちらか一方の版の完全な集合になる。
+func newToolListStabilityMiddleware(state *openAPIServerState) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method != authzMethodToolsList {
+				return next(ctx, method, req)
+			}
+			state.listMu.RLock()
+			defer state.listMu.RUnlock()
+			return next(ctx, method, req)
+		}
+	}
+}
+
 // refreshServer は spec を取り直し、内容が変わっていればツール定義を入れ替える。
 // 入れ替えを行った場合のみ true を返す。変更が specRefreshRejectOn 以上の
 // 破壊的変更を含む場合は入れ替えず、既存のツールを提供し続ける（false, nil）。
 func (s *MCPServer) refreshServer(ctx context.Context, name string) (bool, error) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false, errMCPServerClosed
+	}
 	state, ok := s.openAPIStates[name]
 	var (
 		baseSpec     *openapi3.T
@@ -106,24 +141,35 @@ func (s *MCPServer) refreshServer(ctx context.Context, name string) (bool, error
 	// rejected breaking change, so the WARN is logged once per revision
 	// rather than on every tick until the spec is fixed.
 	if err := checkCatalogBaseURL(register); err != nil {
-		s.mu.Lock()
-		state.rejectedHash = newHash
-		s.mu.Unlock()
+		s.recordRejected(state, newHash)
 		s.metrics.rejected.Add(ctx, 1, metric.WithAttributes(
 			attribute.String("server", name), attribute.String("reason", rejectReasonBaseURL),
 		))
 		return false, err
 	}
 	if s.rejectSpecChanges(ctx, name, baseSpec, baseOps, register, rejectOn) {
-		s.mu.Lock()
-		state.rejectedHash = newHash
-		s.mu.Unlock()
+		s.recordRejected(state, newHash)
 		return false, nil
 	}
 
+	// ツールの入れ替えは s.mu（ToolCatalog との排他）と state.listMu（tools/list
+	// との排他）の両方を保持したまま行う。AddTool と RemoveTools の間で
+	// tools/list が走ると、追加された新ツールとまだ削除されていない旧ツールが
+	// 同時に見える（半新半旧の集合）ため、両方を 1 つの臨界区間にまとめる。
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		// 取得中に Close された。取得結果は捨て、現在のツールをそのまま残す。
+		return false, errMCPServerClosed
+	}
+	state.listMu.Lock()
+	defer state.listMu.Unlock()
+
 	toolInfos := attachTools(state.srv, register, s.mediaUploader)
+	if s.swapPause != nil {
+		// テスト専用フック: AddTool と RemoveTools の間の競合窓を広げる。
+		s.swapPause()
+	}
 	removed := make([]string, 0, len(state.toolInfos))
 	for _, prev := range state.toolInfos {
 		if !slices.ContainsFunc(toolInfos, func(ti ToolInfo) bool { return ti.Name == prev.Name }) {
@@ -135,6 +181,16 @@ func (s *MCPServer) refreshServer(ctx context.Context, name string) (bool, error
 	}
 	state.adopt(register, toolInfos)
 	return true, nil
+}
+
+// recordRejected は拒否した spec のハッシュを記録する。Close 済みなら何もしない。
+func (s *MCPServer) recordRejected(state *openAPIServerState, hash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	state.rejectedHash = hash
 }
 
 // rejectSpecChanges は base（現在提供中の spec）から register の spec への変更を
@@ -321,6 +377,9 @@ func (s *MCPServer) refreshLoop(ctx context.Context, name string, interval time.
 			// 取得・パースに失敗しても既存のツール定義は残したまま次回に持ち越す。
 			changed, err := s.refreshServer(ctx, name)
 			switch {
+			case errors.Is(err, errMCPServerClosed):
+				// Close 済み。取得結果は採用せず、ループも終える。
+				return
 			case errors.Is(err, errBaseURLUnresolved):
 				slog.ErrorContext(ctx, "spec refresh rejected; keeping the previous spec and tools",
 					slog.String("server", name), slog.String("reason", rejectReasonBaseURL),

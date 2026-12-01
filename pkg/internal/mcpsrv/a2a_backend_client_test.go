@@ -913,6 +913,58 @@ func TestA2ABackendClient_Close_RefusesFurtherUse(t *testing.T) {
 	require.Contains(t, err.Error(), "client closed")
 }
 
+// TestA2ABackendClient_Close_CancelsInFlightCardFetch は、Agent Card の取得が
+// 応答待ちで止まっている最中に Close したとき、取得が直ちに打ち切られることを
+// 確認する（カタログ照会の打ち切りはこの取得に依存する）。
+func TestA2ABackendClient_Close_CancelsInFlightCardFetch(t *testing.T) {
+	t.Setenv("TEST", "true")
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	c := NewA2ABackendClient("translator", &config.Server{
+		Name: "translator", Transport: config.MCPTransportA2A, URL: srv.URL,
+	}, nil)
+
+	cardErr := make(chan error, 1)
+	go func() {
+		_, err := c.EnsureCard(context.Background())
+		cardErr <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("card fetch did not start")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on the in-flight card fetch")
+	}
+	select {
+	case err := <-cardErr:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight card fetch was not cancelled by Close")
+	}
+}
+
 func TestA2AStateString(t *testing.T) {
 	require.Equal(t, "completed", a2aStateString(a2a.TaskStateCompleted))
 	require.Equal(t, "input-required", a2aStateString(a2a.TaskStateInputRequired))

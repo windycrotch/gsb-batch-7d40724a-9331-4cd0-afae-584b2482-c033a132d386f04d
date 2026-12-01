@@ -897,7 +897,9 @@ gateway:
     interval: 5m
 ```
 
-Changes are detected by hashing the fetched spec document, so a change made only in an externally `$ref`-ed document leaves the hash unchanged and is not picked up. When a fetch or parse fails, the existing tool definitions are kept and the next interval retries.
+Changes are detected by hashing the fetched spec document, so a change made only in an externally `$ref`-ed document leaves the hash unchanged and is not picked up. When a fetch or parse fails, the existing tool definitions are kept and the next interval retries — a failed refresh never drops the server to zero tools.
+
+A refresh swaps the whole tool set in one step: `tools/list` and the `/mcp/list?tools=true` catalog always return either the previous complete set or the new complete set, never a mix of the two, even while a refresh runs concurrently with requests. Graceful shutdown stops the refresh loop and cancels any in-flight spec fetch or MCP-backend catalog query; once shutdown has returned, no new upstream request starts and a fetch that finishes afterwards is not written back to the server state.
 
 ##### Breaking changes during refresh
 

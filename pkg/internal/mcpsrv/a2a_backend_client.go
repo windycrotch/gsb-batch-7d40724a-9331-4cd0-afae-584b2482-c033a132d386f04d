@@ -86,6 +86,10 @@ type A2ABackendClient struct {
 	card   *a2a.AgentCard
 	client *a2aclient.Client
 	closed bool
+	// lifecycleCtx は Close でキャンセルされ、進行中の Card 取得（カタログ
+	// クエリに含まれる）を直ちに打ち切る。mu が守る。
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
 }
 
 // a2aClientOption は NewA2ABackendClient の任意設定。
@@ -118,10 +122,19 @@ func NewA2ABackendClient(
 			),
 		},
 	}
+	c.lifecycleCtx, c.lifecycleCancel = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c
+}
+
+// lifecycle は Card 取得に紐付けるライフサイクル ctx を返す。mu が守る。
+// Close 済みなら既にキャンセル済み。
+func (c *A2ABackendClient) lifecycle() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lifecycleCtx
 }
 
 // parseAgentCard は両形式の Agent Card を復号する。v1.0 の Card は
@@ -267,6 +280,9 @@ func (c *A2ABackendClient) resolveCard(
 ) (*a2a.AgentCard, *a2aclient.Client, error) {
 	resolveCtx, cancel := context.WithTimeout(ctx, c.cfg.CallTimeoutOrDefault())
 	defer cancel()
+	// Close で進行中の取得を直ちに打ち切る。
+	stop := context.AfterFunc(c.lifecycle(), cancel)
+	defer stop()
 
 	resolver := &agentcard.Resolver{Client: c.cardHTTPClient, CardParser: parseAgentCard}
 	var opts []agentcard.ResolveOption
@@ -293,10 +309,14 @@ func (c *A2ABackendClient) resolveCard(
 }
 
 // Close はキャッシュした Card/クライアントを破棄し、以降の利用を拒否する。
+// 進行中の Card 取得はライフサイクル ctx のキャンセルで直ちに打ち切られる。
 func (c *A2ABackendClient) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
+	if c.lifecycleCancel != nil {
+		c.lifecycleCancel()
+	}
 	if c.client != nil {
 		_ = c.client.Destroy()
 		c.client = nil

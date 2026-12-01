@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -589,4 +590,281 @@ func TestMCPServer_RefreshServer_InitialFetchFailed_NoBaseToCheck(t *testing.T) 
 	require.True(t, changed)
 	require.ElementsMatch(t, []string{"ping"}, listToolNames(t, srv))
 	require.Empty(t, counterValues(t, reader, "manifold.openapi.spec_refresh.changes"))
+}
+
+// gatedSpecServer は spec の応答を任意の時点まで保留できる仕様サーバー。
+// 「リフレッシュの取得中に Close する」といったタイミングを決定的に作るために使う。
+// started には保留（gate）中のリクエストが届いた時点でのみ通知するので、起動時の
+// 取得では発火しない。
+type gatedSpecServer struct {
+	*httptest.Server
+
+	mu      sync.Mutex
+	body    string
+	started chan struct{}
+	release chan struct{}
+	// gate が真の間、リクエストは release が閉じられるまで待つ。
+	gate bool
+}
+
+func newGatedSpecServer(t *testing.T, body string) *gatedSpecServer {
+	t.Helper()
+	s := &gatedSpecServer{
+		body:    body,
+		started: make(chan struct{}, 16),
+		release: make(chan struct{}),
+	}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		s.mu.Lock()
+		gate, body := s.gate, s.body
+		s.mu.Unlock()
+		if gate {
+			select {
+			case s.started <- struct{}{}:
+			default:
+			}
+			<-s.release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *gatedSpecServer) setBody(body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.body = body
+}
+
+// gateNext は次のリクエスト以降を release まで保留する。
+func (s *gatedSpecServer) gateNext() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gate = true
+}
+
+func (s *gatedSpecServer) releasePending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gate {
+		s.gate = false
+		close(s.release)
+	}
+}
+
+func newGatedRefreshTestMCPServer(
+	t *testing.T, spec *gatedSpecServer, opts ...Option,
+) *MCPServer {
+	t.Helper()
+	server := &config.Server{
+		Name:        "api",
+		Description: "test api",
+		Spec:        spec.URL + "/openapi.json",
+		BaseURL:     spec.URL,
+	}
+	u, _ := url.Parse("https://example.com")
+	s := NewMCPServer(
+		config.Servers{"api": server},
+		storage.NewContentManagementService(u, storage.NewNoopUploader()),
+		opts...,
+	)
+	require.NoError(t, s.Init(t.Context()))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// TestMCPServer_RefreshServer_AddedOperation_CatalogSeesNewTool は、リフレッシュ
+// 成功後に新しいツールが ToolCatalog と tools/list の両方から見えることを確認する。
+func TestMCPServer_RefreshServer_AddedOperation_CatalogSeesNewTool(t *testing.T) {
+	t.Setenv("TEST", "true")
+	spec := newSpecTestServer(t, specWithOperations("ping"))
+	s := newRefreshTestMCPServer(t, spec, nil)
+
+	spec.setBody(specWithOperations("ping", "pong"))
+	changed, err := s.refreshServer(t.Context(), "api")
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	catalog, err := s.ToolCatalog(t.Context(), "api")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []ToolInfo{{Name: "ping"}, {Name: "pong"}}, catalog)
+
+	srv, err := s.Server("api")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"ping", "pong"}, listToolNames(t, srv))
+}
+
+// TestMCPServer_RefreshServer_RemovedOperation_CatalogDropsTool は、リフレッシュで
+// 消えたツールが ToolCatalog と tools/list のどちらにも残らないことを確認する。
+func TestMCPServer_RefreshServer_RemovedOperation_CatalogDropsTool(t *testing.T) {
+	t.Setenv("TEST", "true")
+	spec := newSpecTestServer(t, specWithOperations("ping", "pong"))
+	s := newRefreshTestMCPServer(t, spec, nil)
+
+	spec.setBody(specWithOperations("ping"))
+	changed, err := s.refreshServer(t.Context(), "api")
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	catalog, err := s.ToolCatalog(t.Context(), "api")
+	require.NoError(t, err)
+	require.Equal(t, []ToolInfo{{Name: "ping"}}, catalog)
+
+	srv, err := s.Server("api")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"ping"}, listToolNames(t, srv))
+}
+
+// TestMCPServer_RefreshServer_FetchFailure_CatalogKeepsPreviousTools は、リフレッシュ
+// の取得に失敗しても、直前の版のツールがカタログに残り、ゼロツールにならないこ
+// とを確認する。
+func TestMCPServer_RefreshServer_FetchFailure_CatalogKeepsPreviousTools(t *testing.T) {
+	t.Setenv("TEST", "true")
+	spec := newSpecTestServer(t, specWithOperations("ping", "pong"))
+	s := newRefreshTestMCPServer(t, spec, nil)
+
+	spec.setStatus(http.StatusServiceUnavailable)
+	changed, err := s.refreshServer(t.Context(), "api")
+	require.Error(t, err)
+	require.False(t, changed)
+
+	catalog, err := s.ToolCatalog(t.Context(), "api")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []ToolInfo{{Name: "ping"}, {Name: "pong"}}, catalog)
+
+	srv, err := s.Server("api")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"ping", "pong"}, listToolNames(t, srv))
+}
+
+// TestMCPServer_RefreshServer_CatalogNeverSeesHalfSwappedSet は、tools/list と
+// ToolCatalog がリフレッシュの入れ替えと競合しても、常に「旧版の完全な集合」か
+// 「新版の完全な集合」のどちらかだけを見る（半新半旧を見ない）ことを検証する。
+//
+// 決定的に過渡状態を踏むため、入れ替えの AddTool と RemoveTools の間
+// （swapPause）で一度停止する。排他が無ければ、この停止中に tools/list が
+// 新ツールと旧ツールの混ざった集合を返してしまう。
+func TestMCPServer_RefreshServer_CatalogNeverSeesHalfSwappedSet(t *testing.T) {
+	t.Setenv("TEST", "true")
+	spec := newSpecTestServer(t, specWithOperations("ping", "pong"))
+	s := newRefreshTestMCPServer(t, spec, nil)
+	srv, err := s.Server("api")
+	require.NoError(t, err)
+
+	// 入れ替えの途中で一度だけ停止し、その間に tools/list を 1 回呼ばせる。
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	s.swapPause = func() {
+		close(paused)
+		<-resume
+	}
+
+	type listResult struct {
+		names []string
+		err   error
+	}
+	listed := make(chan listResult, 1)
+	// 入れ替えは ping/pong → pong/extra（旧: ping,pong / 新: pong,extra）。
+	// 途中で止まったら tools/list を呼ぶ。排他が効いていれば、RemoveTools の
+	// 完了まで待たされ、結果は旧版か新版のどちらかになる。
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		spec.setBody(specWithOperations("pong", "extra"))
+		_, _ = s.refreshServer(context.Background(), "api")
+	}()
+	<-paused
+	go func() {
+		names, err := tryListToolNames(t.Context(), srv)
+		slices.Sort(names)
+		listed <- listResult{names: names, err: err}
+	}()
+	// tools/list が呼ばれた (ブロックした) ことを確認してから入れ替えを再開する。
+	time.Sleep(100 * time.Millisecond)
+	close(resume)
+	<-refreshDone
+
+	res := <-listed
+	require.NoError(t, res.err)
+	oldSet := []string{"ping", "pong"}
+	newSet := []string{"extra", "pong"}
+	require.True(t,
+		slices.Equal(res.names, oldSet) || slices.Equal(res.names, newSet),
+		"tools/list observed a mixed/partial set: %v", res.names,
+	)
+
+	// ToolCatalog も同じくどちらか一方の完全な集合だけを返す。
+	catalog, err := s.ToolCatalog(t.Context(), "api")
+	require.NoError(t, err)
+	names := make([]string, len(catalog))
+	for i, in := range catalog {
+		names[i] = in.Name
+	}
+	slices.Sort(names)
+	require.True(t,
+		slices.Equal(names, oldSet) || slices.Equal(names, newSet),
+		"ToolCatalog observed a mixed/partial set: %v", names,
+	)
+}
+
+// TestMCPServer_Close_CancelsInFlightRefresh は、spec 取得の最中に Close したとき、
+// Close が取得の完了を待たずに戻り、取得結果が後から状態へ書き戻されないことを
+// 確認する。
+func TestMCPServer_Close_CancelsInFlightRefresh(t *testing.T) {
+	t.Setenv("TEST", "true")
+	spec := newGatedSpecServer(t, specWithOperations("ping", "pong"))
+	s := newGatedRefreshTestMCPServer(t, spec)
+	before, err := s.ToolCatalog(t.Context(), "api")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []ToolInfo{{Name: "ping"}, {Name: "pong"}}, before)
+
+	// リフレッシュの取得をゲートで止めてから Close する。
+	spec.gateNext()
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		// 取得は Close のキャンセルで失敗するか、release で完了した後に closed を
+		// 見て結果を捨てるかのどちらか。どちらでも良い。
+		_, _ = s.refreshServer(context.Background(), "api")
+	}()
+	select {
+	case <-spec.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh did not start fetching the spec")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on the in-flight refresh")
+	}
+
+	// ゲートを解放しても、Close 済みなので取得結果は状態へ書き戻されない。
+	spec.setBody(specWithOperations("ping", "pong", "extra"))
+	spec.releasePending()
+	select {
+	case <-refreshDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight refresh did not finish after the gate was released")
+	}
+
+	// Close 後に完了した取得の結果（extra を足した新版）が状態へ書き戻されて
+	// いないこと。書き戻されていれば、close 済みでも内部状態が変わってしまう。
+	s.mu.Lock()
+	state := s.openAPIStates["api"]
+	infos := slices.Clone(state.toolInfos)
+	s.mu.Unlock()
+	require.ElementsMatch(t, []ToolInfo{{Name: "ping"}, {Name: "pong"}}, infos,
+		"the refresh that finished after Close must not write back its result")
+
+	// Close 後のカタログ照会は失敗し、閉じたサーバーの状態を返さない。
+	_, err = s.ToolCatalog(t.Context(), "api")
+	require.ErrorIs(t, err, errMCPServerClosed)
 }

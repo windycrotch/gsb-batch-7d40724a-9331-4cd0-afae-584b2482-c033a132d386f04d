@@ -68,15 +68,52 @@ type MCPBackendClient struct {
 	// googleSource は googleServiceAccount のアクセストークンのキャッシュ。
 	// 接続ごとに作り直すと毎回トークンを取り直してしまうため共有する。
 	googleSource goauth2.TokenSource
+	// lifecycleCtx は Close でキャンセルされ、進行中の呼び出し（ディレクトリ
+	// クエリを含む）を直ちに打ち切る。rtMu が守る。初回利用時に生成する。
+	// lifecycleStopped が真なら新規の呼び出しには既にキャンセル済みの ctx を返す。
+	lifecycleCtx     context.Context
+	lifecycleCancel  context.CancelFunc
+	lifecycleStopped bool
+}
+
+// lifecycle returns the client's lifecycle context, cancelled by Close, and
+// creates it on first use. Both lifecycle() and Close serialize on rtMu, so a
+// call sees either a context Close will cancel, or one created after Close has
+// already stopped the client, which is therefore born cancelled. Either way, a
+// call that passes the closed check in withStatelessSession is also interrupted
+// by Close, so an in-flight directory query ends promptly instead of running
+// to its per-call timeout.
+func (c *MCPBackendClient) lifecycle() context.Context {
+	c.rtMu.Lock()
+	defer c.rtMu.Unlock()
+	if c.lifecycleCtx == nil {
+		c.lifecycleCtx, c.lifecycleCancel = context.WithCancel(context.Background())
+		if c.lifecycleStopped {
+			c.lifecycleCancel()
+		}
+	}
+	return c.lifecycleCtx
 }
 
 // withCallTimeout は ctx に1呼び出し分のタイムアウト（CallTimeoutOrDefault）を
 // 課す。呼び出し ctx にのみ適用するもので、stdio のプロセス寿命には影響しない
 // （buildTransport でプロセスはリクエスト ctx から切り離している）。
+// クライアントの lifecyle も紐付け、Close でただちに打ち切れるようにする。
 func (c *MCPBackendClient) withCallTimeout(
 	ctx context.Context,
 ) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, c.cfg.CallTimeoutOrDefault())
+	life := c.lifecycle()
+	if life.Err() != nil {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		return cancelled, func() {}
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.CallTimeoutOrDefault())
+	stop := context.AfterFunc(life, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // sharedTransport は http バックエンド共通のベース RoundTripper（otel 計装済み）
@@ -258,6 +295,12 @@ func (c *MCPBackendClient) invalidateSession(session *mcp.ClientSession) {
 // ユーザー・テナントをまたいでセッションが共有されることがない。
 // Close 済みのクライアントでは接続せずエラーを返し、接続中に Close が
 // 割り込んだ場合もセッションを破棄してエラーを返す（stdio パスと同じ挙動）。
+//
+// SDK は呼び出しのキャンセル時にもセッションのクローズを待つことがあり、応答
+// しない上流ではそれが戻らない。ゲートウェイのシャットダウンや呼び出し元の
+// 打ち切りを上流の無応答に引きずられないよう、セッション操作は別 goroutine で
+// 行い、ctx の終了時はその完了を待たずに ctx.Err() を返す。セッション自体は
+// 上流が応答した時点でクローズされる。
 func (c *MCPBackendClient) withStatelessSession(
 	ctx context.Context,
 	fn func(*mcp.ClientSession) error,
@@ -269,6 +312,22 @@ func (c *MCPBackendClient) withStatelessSession(
 		return fmt.Errorf("backend %s: client closed", c.name)
 	}
 
+	done := make(chan error, 1)
+	go func() { done <- c.runStatelessSession(ctx, fn) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// runStatelessSession は withStatelessSession の本体。セッションの確立・確認・
+// 実行・クローズを行い、その成否を返す。
+func (c *MCPBackendClient) runStatelessSession(
+	ctx context.Context,
+	fn func(*mcp.ClientSession) error,
+) error {
 	session, err := c.connect(ctx)
 	if err != nil {
 		return fmt.Errorf("backend %s: connect: %w", c.name, err)
@@ -278,7 +337,7 @@ func (c *MCPBackendClient) withStatelessSession(
 	// シャットダウン中のリクエストがツール呼び出しとしてバックエンドへ
 	// 到達しないようにするため。
 	c.mu.Lock()
-	closed = c.closed
+	closed := c.closed
 	c.mu.Unlock()
 	if closed {
 		session.Close()
@@ -533,8 +592,15 @@ func (c *MCPBackendClient) GetPrompt(
 
 // Close はバックエンドとの接続を閉じ、以降の接続を禁止する。
 // 進行中の接続試行を待たずに即座に返る。試行中だったセッションは
-// リーダー側が closed フラグを見て破棄する。
+// リーダー側が closed フラグを見て破棄する。進行中のディレクトリクエリ
+// （ListToolInfos 等）はライフサイクル ctx のキャンセルで直ちに打ち切られる。
 func (c *MCPBackendClient) Close() {
+	c.rtMu.Lock()
+	if c.lifecycleCancel != nil {
+		c.lifecycleCancel()
+	}
+	c.lifecycleStopped = true
+	c.rtMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true

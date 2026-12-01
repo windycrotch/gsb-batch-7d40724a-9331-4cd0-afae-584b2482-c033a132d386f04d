@@ -38,11 +38,16 @@ type MCPServer struct {
 	// mu guards openAPIStates, refreshCancel and refreshRejectOn, which the
 	// spec refresh goroutines touch concurrently with request handling.
 	mu            sync.Mutex
+	closed        bool
 	openAPIStates map[string]*openAPIServerState
 	refreshCancel context.CancelFunc
 	refreshWG     sync.WaitGroup
 	// refreshRejectOn is gateway.specRefresh.rejectOn, set by StartSpecRefresh.
 	refreshRejectOn string
+	// swapPause is a test-only hook called between AddTool and RemoveTools
+	// during a refresh swap, to widen the window a concurrent tools/list could
+	// observe. nil in production.
+	swapPause func()
 
 	mediaUploader *storage.ContentManagementService
 
@@ -137,6 +142,14 @@ func (s *MCPServer) registerOpenAPIServer(
 		}
 		state.adopt(register, toolInfos)
 	}
+	// tools/list が spec リフレッシュの入れ替え（AddTool/RemoveTools）と
+	// 交錯しないよう、排他ミドルウェアを 1 枚足す。AddReceivingMiddleware は
+	// 呼ぶたびに先頭を外側に積むため、この追加は既存のミドルウェアより内側に
+	// なる。リフレッシュの入れ替えはその外側で起きるが、入れ替え自体は
+	// state.listMu の書き込みロックの下で行い、このミドルウェアは SDK の
+	// 組み込み tools/list ハンドラを読み取りロックの下で実行する。これにより
+	// tools/list は入れ替えの前か後の完全な集合だけを見る。
+	srv.AddReceivingMiddleware(newToolListStabilityMiddleware(state))
 	s.openAPIStates[name] = state
 	return nil
 }
@@ -325,6 +338,11 @@ func (s *MCPServer) mediaService() storage.MediaService {
 	return s.mediaUploader
 }
 
+// errMCPServerClosed is returned when work would touch a closed MCPServer: a
+// spec refresh finishing after Close, or a ToolCatalog query racing with it.
+// Nothing is sent upstream and no result is written back once this is returned.
+var errMCPServerClosed = errors.New("mcp server closed")
+
 // ToolCatalog returns the full (name, description) tool list for name,
 // independent of any per-caller tools/list authz filtering (see
 // authz_middleware.go): OpenAPI mode reads it from openAPIStates, MCP
@@ -332,8 +350,17 @@ func (s *MCPServer) mediaService() storage.MediaService {
 // every call. Reverse-transport servers have no catalog here — their tools
 // only exist per-identityKey after a browser connects — and are reported as
 // "not found" like any other unknown name.
+//
+// The OpenAPI snapshot is taken under the same lock the refresh adopts its
+// new tool set under, so a catalog query never observes a half-swapped
+// collection: it sees either the old or the new complete set. Backend
+// queries connect independently per call and are unaffected by refresh.
 func (s *MCPServer) ToolCatalog(ctx context.Context, name string) ([]ToolInfo, error) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errMCPServerClosed
+	}
 	state, hasOpenAPI := s.openAPIStates[name]
 	var infos []ToolInfo
 	if hasOpenAPI {
@@ -376,7 +403,12 @@ func (s *MCPServer) backendToolInfos(ctx context.Context, name string) ([]ToolIn
 }
 
 // Close は spec リフレッシュの goroutine を停止し、全バックエンドクライアントの接続を閉じる。
+// 戻った後に新しい上流リクエストが始まることはなく、停止前に始まったリフレッシュの
+// 結果が状態へ書き戻されることもない（refreshServer が closed を確認する）。
 func (s *MCPServer) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	s.stopSpecRefresh()
 	for _, fs := range s.promptFiles {
 		fs.close()
