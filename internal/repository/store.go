@@ -23,10 +23,11 @@ type Querier interface {
 type Store struct {
 	db *sql.DB
 
-	Authors   *AuthorRepository
-	Books     *BookRepository
-	Borrowers *BorrowerRepository
-	Loans     *LoanRepository
+	Authors     *AuthorRepository
+	Books       *BookRepository
+	Borrowers   *BorrowerRepository
+	Loans       *LoanRepository
+	Idempotency *IdempotencyRepository
 }
 
 func NewStore(db *sql.DB) *Store {
@@ -35,11 +36,12 @@ func NewStore(db *sql.DB) *Store {
 
 func newStoreFrom(db *sql.DB, q Querier) *Store {
 	return &Store{
-		db:        db,
-		Authors:   NewAuthorRepository(q),
-		Books:     NewBookRepository(q),
-		Borrowers: NewBorrowerRepository(q),
-		Loans:     NewLoanRepository(q),
+		db:          db,
+		Authors:     NewAuthorRepository(q),
+		Books:       NewBookRepository(q),
+		Borrowers:   NewBorrowerRepository(q),
+		Loans:       NewLoanRepository(q),
+		Idempotency: NewIdempotencyRepository(q),
 	}
 }
 

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"Library-Management-Backend/internal/models"
@@ -71,6 +72,85 @@ func TestBookRepository_Update_UnknownAuthor(t *testing.T) {
 	book.AuthorID = 9999
 	if err := store.Books.Update(ctx, book); err == nil {
 		t.Error("expected an error updating a book to reference a nonexistent author")
+	}
+}
+
+// TestBookRepository_Update_AdjustsAvailabilityWithTotal checks the
+// accounting invariant survives an edit to total_copies: growing the
+// shelf makes the extra copies available, and shrinking it reduces
+// availability by the same amount — outstanding loans are never silently
+// stranded.
+func TestBookRepository_Update_AdjustsAvailabilityWithTotal(t *testing.T) {
+	store := newTestDB(t)
+	ctx := context.Background()
+	author := seedAuthor(t, store, "Author")
+
+	book := &models.Book{Title: "Book", AuthorID: author.ID, TotalCopies: 2}
+	if err := store.Books.Create(ctx, book); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// Claim one copy with a loan to create an outstanding borrow.
+	if err := store.Books.DecrementAvailable(ctx, book.ID); err != nil {
+		t.Fatalf("decrement: %v", err)
+	}
+
+	// Grow 2 -> 4: available 1 -> 3.
+	book.TotalCopies = 4
+	if err := store.Books.Update(ctx, book); err != nil {
+		t.Fatalf("grow update: %v", err)
+	}
+	got, err := store.Books.GetByID(ctx, book.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.TotalCopies != 4 || got.AvailableCopies != 3 {
+		t.Errorf("expected 3 of 4 available after growing the shelf, got %d of %d", got.AvailableCopies, got.TotalCopies)
+	}
+
+	// Shrink 4 -> 2: available 3 -> 1, still exactly total - one on loan.
+	got.TotalCopies = 2
+	if err := store.Books.Update(ctx, got); err != nil {
+		t.Fatalf("shrink update: %v", err)
+	}
+	got, err = store.Books.GetByID(ctx, book.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.TotalCopies != 2 || got.AvailableCopies != 1 {
+		t.Errorf("expected 1 of 2 available after shrinking the shelf, got %d of %d", got.AvailableCopies, got.TotalCopies)
+	}
+}
+
+// TestBookRepository_Update_CannotShrinkBelowOnLoan rejects an edit that
+// would make total_copies smaller than the number of copies currently on
+// loan, rather than driving available_copies negative.
+func TestBookRepository_Update_CannotShrinkBelowOnLoan(t *testing.T) {
+	store := newTestDB(t)
+	ctx := context.Background()
+	author := seedAuthor(t, store, "Author")
+
+	book := &models.Book{Title: "Book", AuthorID: author.ID, TotalCopies: 2}
+	if err := store.Books.Create(ctx, book); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := store.Books.DecrementAvailable(ctx, book.ID); err != nil {
+			t.Fatalf("decrement %d: %v", i, err)
+		}
+	}
+
+	book.TotalCopies = 1 // one fewer than the two copies on loan
+	err := store.Books.Update(ctx, book)
+	if !errors.Is(err, ErrCopiesBelowOnLoan) {
+		t.Fatalf("expected ErrCopiesBelowOnLoan, got %v", err)
+	}
+
+	got, getErr := store.Books.GetByID(ctx, book.ID)
+	if getErr != nil {
+		t.Fatalf("get: %v", getErr)
+	}
+	if got.TotalCopies != 2 || got.AvailableCopies != 0 {
+		t.Errorf("rejected update must leave the book unchanged, got %d of %d", got.AvailableCopies, got.TotalCopies)
 	}
 }
 

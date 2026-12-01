@@ -116,10 +116,20 @@ func (r *BookRepository) List(ctx context.Context, filter BookFilter, limit, off
 
 func (r *BookRepository) Update(ctx context.Context, b *models.Book) error {
 	now := time.Now().UTC()
+	// available_copies tracks total_copies minus outstanding loans, so
+	// changing the shelf size must move availability by the same delta —
+	// otherwise an edit could silently break the accounting invariant
+	// (or, growing the shelf, leave copies nobody can ever borrow).
+	// Doing it in this one statement keeps the read of the old total and
+	// the write of the new both atomic. The schema's CHECK constraints
+	// reject a reduction below the number of copies currently on loan.
 	res, err := r.db.ExecContext(ctx,
-		`UPDATE books SET isbn = ?, title = ?, author_id = ?, genre = ?, published_year = ?, total_copies = ?, updated_at = ?
+		`UPDATE books SET isbn = ?, title = ?, author_id = ?, genre = ?, published_year = ?,
+		                 available_copies = available_copies + (? - total_copies),
+		                 total_copies = ?, updated_at = ?
 		 WHERE id = ?`,
-		b.ISBN, b.Title, b.AuthorID, b.Genre, b.PublishedYear, b.TotalCopies, now, b.ID,
+		b.ISBN, b.Title, b.AuthorID, b.Genre, b.PublishedYear,
+		b.TotalCopies, b.TotalCopies, now, b.ID,
 	)
 	if err != nil {
 		if IsForeignKeyViolation(err) {
@@ -127,6 +137,9 @@ func (r *BookRepository) Update(ctx context.Context, b *models.Book) error {
 		}
 		if IsUniqueViolation(err) {
 			return ErrDuplicateISBN
+		}
+		if IsCheckViolation(err) {
+			return ErrCopiesBelowOnLoan
 		}
 		return fmt.Errorf("update book %d: %w", b.ID, err)
 	}
@@ -188,6 +201,7 @@ func (r *BookRepository) IncrementAvailable(ctx context.Context, bookID int64) e
 var (
 	ErrDuplicateISBN     = errors.New("a book with this ISBN already exists")
 	ErrNoCopiesAvailable = errors.New("no copies available")
+	ErrCopiesBelowOnLoan = errors.New("total copies cannot be reduced below the number of copies currently on loan")
 )
 
 func IsUniqueViolation(err error) bool {
@@ -196,4 +210,8 @@ func IsUniqueViolation(err error) bool {
 
 func IsForeignKeyViolation(err error) bool {
 	return strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
+}
+
+func IsCheckViolation(err error) bool {
+	return strings.Contains(err.Error(), "CHECK constraint failed")
 }

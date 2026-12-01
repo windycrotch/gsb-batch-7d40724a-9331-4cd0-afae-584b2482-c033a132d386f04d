@@ -205,3 +205,103 @@ func TestLoanService_OverdueStatus(t *testing.T) {
 		t.Errorf("expected 0 active (non-overdue) loans, got %d", activePage.TotalItems)
 	}
 }
+
+// TestLoanService_BorrowIdempotent_ReplaysSameLoan exercises the service
+// API directly (below HTTP): a repeated BorrowIdempotent with one key
+// returns the same loan and only decrements the copy once.
+func TestLoanService_BorrowIdempotent_ReplaysSameLoan(t *testing.T) {
+	svc, _ := newTestServices(t)
+	ctx := context.Background()
+	bookID, borrowerID := seedBookAndBorrower(t, svc, 2)
+
+	first, err := svc.Loans.BorrowIdempotent(ctx, bookID, borrowerID, 0, "svc-key")
+	if err != nil {
+		t.Fatalf("first idempotent borrow: %v", err)
+	}
+	second, err := svc.Loans.BorrowIdempotent(ctx, bookID, borrowerID, 0, "svc-key")
+	if err != nil {
+		t.Fatalf("replay idempotent borrow: %v", err)
+	}
+	if first.ID != second.ID {
+		t.Errorf("expected the replay to return loan %d, got %d", first.ID, second.ID)
+	}
+
+	book, err := svc.Books.Get(ctx, bookID)
+	if err != nil {
+		t.Fatalf("get book: %v", err)
+	}
+	if book.AvailableCopies != 1 {
+		t.Errorf("expected exactly one copy claimed after a replayed borrow, got available=%d", book.AvailableCopies)
+	}
+
+	if _, err := svc.Loans.BorrowIdempotent(ctx, bookID, borrowerID, 0, "svc-key-2"); err != nil {
+		t.Fatalf("a distinct key must be a distinct borrow: %v", err)
+	}
+	book, _ = svc.Books.Get(ctx, bookID)
+	if book.AvailableCopies != 0 {
+		t.Errorf("expected both copies claimed by distinct-key borrows, got available=%d", book.AvailableCopies)
+	}
+}
+
+// TestLoanService_ReturnIdempotent_ReplaysSameResult mirrors the borrow
+// case for returns.
+func TestLoanService_ReturnIdempotent_ReplaysSameResult(t *testing.T) {
+	svc, _ := newTestServices(t)
+	ctx := context.Background()
+	bookID, borrowerID := seedBookAndBorrower(t, svc, 1)
+
+	loan, err := svc.Loans.Borrow(ctx, bookID, borrowerID, 0)
+	if err != nil {
+		t.Fatalf("borrow: %v", err)
+	}
+
+	first, err := svc.Loans.ReturnIdempotent(ctx, loan.ID, "svc-return-key")
+	if err != nil {
+		t.Fatalf("first idempotent return: %v", err)
+	}
+	if first.ReturnedAt == nil {
+		t.Fatal("expected the loan to be marked returned")
+	}
+	second, err := svc.Loans.ReturnIdempotent(ctx, loan.ID, "svc-return-key")
+	if err != nil {
+		t.Fatalf("replay idempotent return: %v", err)
+	}
+	if second.ID != first.ID || second.ReturnedAt == nil {
+		t.Errorf("expected the replay to return the same returned loan, got %+v", second)
+	}
+
+	book, _ := svc.Books.Get(ctx, bookID)
+	if book.AvailableCopies != book.TotalCopies {
+		t.Errorf("expected the copy credited exactly once, got available=%d of %d", book.AvailableCopies, book.TotalCopies)
+	}
+}
+
+// TestLoanService_ReturnIdempotent_RecordsConflict confirms a same-key
+// return that legitimately fails (already returned) replays the conflict
+// rather than succeeding.
+func TestLoanService_ReturnIdempotent_RecordsConflict(t *testing.T) {
+	svc, _ := newTestServices(t)
+	ctx := context.Background()
+	bookID, borrowerID := seedBookAndBorrower(t, svc, 1)
+
+	loan, err := svc.Loans.Borrow(ctx, bookID, borrowerID, 0)
+	if err != nil {
+		t.Fatalf("borrow: %v", err)
+	}
+	// Return it without an key first.
+	if _, err := svc.Loans.Return(ctx, loan.ID); err != nil {
+		t.Fatalf("first return: %v", err)
+	}
+	// Now a keyed return sees an already-returned loan: recorded 409.
+	_, err = svc.Loans.ReturnIdempotent(ctx, loan.ID, "late-return-key")
+	appErr, ok := apperror.As(err)
+	if !ok || appErr.Code != apperror.CodeConflict {
+		t.Fatalf("expected a conflict recording the already-returned state, got %v", err)
+	}
+	// Replaying must give the same conflict, not a success.
+	_, err = svc.Loans.ReturnIdempotent(ctx, loan.ID, "late-return-key")
+	appErr, ok = apperror.As(err)
+	if !ok || appErr.Code != apperror.CodeConflict {
+		t.Errorf("expected the recorded conflict to replay, got %v", err)
+	}
+}

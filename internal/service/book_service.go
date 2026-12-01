@@ -75,6 +75,8 @@ func mapBookError(err error) error {
 		return apperror.Validation("author does not exist", map[string]string{"authorId": "must reference an existing author"})
 	case errors.Is(err, repository.ErrDuplicateISBN):
 		return apperror.Conflict(err.Error())
+	case errors.Is(err, repository.ErrCopiesBelowOnLoan):
+		return apperror.Conflict(err.Error())
 	default:
 		return apperror.Internal(err)
 	}

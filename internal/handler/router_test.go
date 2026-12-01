@@ -22,6 +22,17 @@ import (
 // whole stack end to end, the way a real HTTP client would see it.
 func newTestRouter(t *testing.T) http.Handler {
 	t.Helper()
+	r, _ := newTestRouterWithStore(t)
+	return r
+}
+
+// newTestRouterWithStore is newTestRouter but also hands back the
+// repository Store on the same in-memory database, for tests that need to
+// inspect (or deliberately seed) the underlying ledger alongside HTTP
+// calls — e.g. checking the available-copies invariant, or seeding an
+// already-overdue loan the API itself has no way to create.
+func newTestRouterWithStore(t *testing.T) (http.Handler, *repository.Store) {
+	t.Helper()
 	db, err := repository.Open(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatalf("open db: %v", err)
@@ -50,7 +61,7 @@ func newTestRouter(t *testing.T) http.Handler {
 	store := repository.NewStore(db)
 	services := service.New(store)
 	h := handler.New(services, authenticator, db, cfg.Auth.JWTSecret, cfg.Auth.TokenTTL)
-	return handler.NewRouter(h, cfg)
+	return handler.NewRouter(h, cfg), store
 }
 
 func doRequest(t *testing.T, r http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {

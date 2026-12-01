@@ -53,3 +53,22 @@ CREATE INDEX IF NOT EXISTS idx_loans_borrower_id ON loans (borrower_id);
 -- Speeds up "find the active loan for this book" (returned_at IS NULL),
 -- the hottest query on the borrow/return path.
 CREATE INDEX IF NOT EXISTS idx_loans_active ON loans (book_id, returned_at);
+
+-- Idempotency ledger for the borrow/return endpoints. A client may send an
+-- Idempotency-Key (or a requestId body field); the first request with that
+-- (operation, key) pair performs the work and records its outcome here, and
+-- every later submission with the same pair is answered from this row
+-- instead of being applied a second time. The primary key is the
+-- uniqueness guard: two writers can never both create a record for the
+-- same logical request, so at most one of them can change the loan ledger.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    operation     TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL, -- hash of the request arguments, rejects key reuse for a different request
+    outcome       TEXT NOT NULL CHECK (outcome IN ('pending', 'success', 'failure')),
+    loan_id       INTEGER,       -- set for successful borrow/return; replayed verbatim
+    error_code    TEXT,          -- set for a recorded failure, so a retry gets the same result
+    error_message TEXT,
+    created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (operation, key)
+);

@@ -132,6 +132,15 @@ components:
       name: pageSize
       in: query
       schema: { type: integer, default: 20, maximum: 100 }
+    idempotencyKeyParam:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: >
+        Client-chosen identifier for a borrow/return request. Re-submitting
+        the same identifier replays the first result instead of applying the
+        operation again. Takes precedence over the requestId body/query field.
+      schema: { type: string, maxLength: 255 }
 
   responses:
     NotFound:
@@ -538,7 +547,15 @@ paths:
     post:
       tags: [Loans]
       summary: Borrow a book (checks out one available copy)
+      description: >
+        Idempotent when the client supplies an identifier. Send either an
+        `Idempotency-Key` header or a `requestId` body field; a duplicate
+        submission of the same logical request replays the first request's
+        result (same status and same loan) instead of checking out a second
+        copy. A key reused with different arguments is rejected with 409.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyParam'
       requestBody:
         required: true
         content:
@@ -550,9 +567,10 @@ paths:
                 bookId: { type: integer, format: int64 }
                 borrowerId: { type: integer, format: int64 }
                 loanPeriodDays: { type: integer, default: 14, description: "Defaults to 14 days if omitted or 0." }
+                requestId: { type: string, maxLength: 255, description: "Optional client request identifier; equivalent to the Idempotency-Key header." }
       responses:
         "201":
-          description: Loan created
+          description: Loan created (also returned for a replayed duplicate submission)
           content:
             application/json:
               schema:
@@ -562,7 +580,7 @@ paths:
         "401": { $ref: '#/components/responses/Unauthorized' }
         "404": { $ref: '#/components/responses/NotFound' }
         "409":
-          description: No copies of the book are currently available
+          description: No copies of the book are currently available (replayed verbatim for a retried request with the same identifier), or the identifier was reused for a different request
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -589,7 +607,16 @@ paths:
     post:
       tags: [Loans]
       summary: Return a borrowed book (releases the copy back to the catalog)
+      description: >
+        Idempotent when the client supplies an identifier — via the
+        `Idempotency-Key` header or a `requestId` query parameter. A duplicate
+        submission of the same logical return replays the first result
+        instead of releasing a second copy. Without an identifier, a second
+        return of an already-returned loan still fails with 409.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/idempotencyKeyParam'
+        - { name: requestId, in: query, required: false, schema: { type: string, maxLength: 255 }, description: "Alternative to Idempotency-Key for clients that can't set headers." }
       responses:
         "200":
           description: Returned
@@ -601,7 +628,7 @@ paths:
         "401": { $ref: '#/components/responses/Unauthorized' }
         "404": { $ref: '#/components/responses/NotFound' }
         "409":
-          description: Loan has already been returned
+          description: Loan has already been returned (replayed verbatim for a retried request with the same identifier)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }

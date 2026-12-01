@@ -3,12 +3,33 @@ package handler
 import (
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"Library-Management-Backend/internal/models"
 	"Library-Management-Backend/internal/response"
 	"Library-Management-Backend/internal/service"
 )
+
+// idempotencyKeyHeader is the conventional request header a client can
+// carry to make a retried borrow/return safe.
+const idempotencyKeyHeader = "Idempotency-Key"
+
+// idempotencyKey picks the client-supplied request identifier for a
+// borrow/return. The Idempotency-Key header wins when present; otherwise
+// the optional requestId body field is used (both optional — a request
+// without one keeps the plain, non-idempotent behaviour). The value is
+// trimmed and capped so a client can't bloat the ledger key column.
+func idempotencyKey(r *http.Request, bodyKey string) string {
+	key := strings.TrimSpace(r.Header.Get(idempotencyKeyHeader))
+	if key == "" {
+		key = strings.TrimSpace(bodyKey)
+	}
+	if len(key) > 255 {
+		key = key[:255]
+	}
+	return key
+}
 
 // Borrow checks out a book. POST /api/v1/loans
 func (h *Handler) Borrow(w http.ResponseWriter, r *http.Request) {
@@ -18,7 +39,7 @@ func (h *Handler) Borrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	period := time.Duration(req.LoanPeriodDays) * 24 * time.Hour
-	loan, err := h.services.Loans.Borrow(r.Context(), req.BookID, req.BorrowerID, period)
+	loan, err := h.services.Loans.BorrowIdempotent(r.Context(), req.BookID, req.BorrowerID, period, idempotencyKey(r, req.RequestID))
 	if err != nil {
 		response.Error(w, requestID(r), err)
 		return
@@ -33,7 +54,10 @@ func (h *Handler) Return(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, requestID(r), err)
 		return
 	}
-	loan, err := h.services.Loans.Return(r.Context(), id)
+	// The return endpoint has no body to decode, so its identifier comes
+	// from the header (or a ?requestId= query parameter for clients that
+	// can't easily set headers).
+	loan, err := h.services.Loans.ReturnIdempotent(r.Context(), id, idempotencyKey(r, r.URL.Query().Get("requestId")))
 	if err != nil {
 		response.Error(w, requestID(r), err)
 		return

@@ -169,3 +169,15 @@ sequenceDiagram
 The `available_copies > 0` condition living inside the `UPDATE`'s `WHERE` clause — not a separate `SELECT` followed by an `UPDATE` — is what makes this safe under concurrent borrow requests for the last copy of a title: two simultaneous transactions racing for the same row can't both succeed, because SQLite serializes writes to a row and the loser's `UPDATE` genuinely affects 0 rows rather than corrupting the count to `-1`. `TestLoanService_Borrow_NoCopiesAvailable` in `internal/service` asserts exactly this: `available_copies` reads `0`, never negative, after a failed second borrow.
 
 Return is the mirror image: `MarkReturned` only affects a row `WHERE returned_at IS NULL` (idempotent — a second return attempt on the same loan gets `ErrAlreadyReturned` instead of silently double-crediting `available_copies`), then `IncrementAvailable` releases the copy, both inside the same `WithinTx`.
+
+### Retry-safe borrow/return (idempotency ledger)
+
+A client that times out and resends a borrow or return must not cause the same operation to be applied twice. Both endpoints accept a client-chosen request identifier — the `Idempotency-Key` request header, or equivalently a `requestId` body field on borrow / `?requestId=` query on return. When one is supplied, the checkout/check-in runs inside a transaction that also touches an `idempotency_keys` row keyed by `(operation, key)`:
+
+1. **Claim** — `INSERT` the `(operation, key)` row. The primary key is the concurrency guard: two simultaneous deliveries of the same logical request cannot both insert, so at most one of them proceeds to change the loan ledger. The loser rolls back and replays.
+2. **Apply** — the copy decrement/credit and the loan row happen exactly as before, in that same transaction.
+3. **Complete** — the ledger row records `success` (pointing at the loan) or `failure` (the typed error code/message), committed atomically with the accounting change.
+
+A replay therefore reads the committed ledger row and returns exactly what the first request returned: the same 201 + loan for a duplicated borrow, the same 200 + returned loan for a duplicated return, and the *same* 409 for a first attempt that legitimately failed (e.g. no copies available) — even if availability has since recovered, so a retry never silently turns a recorded failure into a success. A key replayed with different arguments (different book/borrower) is rejected with 409 rather than returning an unrelated result. Without an identifier, the endpoints keep their original behaviour.
+
+`TestBorrow_DuplicateKey_ConcurrentDelivery`, `TestBorrow_DuplicateIdempotencyKey_AppliesOnce`, `TestReturn_DuplicateIdempotencyKey_AppliesOnce`, and `TestBorrow_NoCopiesFailure_IsReplayedNotRetried` in `internal/handler` drive this through the real HTTP router and assert the invariant `available_copies == total_copies - outstanding loans` holds after every burst.

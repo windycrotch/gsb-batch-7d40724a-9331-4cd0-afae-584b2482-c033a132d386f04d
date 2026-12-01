@@ -56,4 +56,10 @@ type BorrowRequest struct {
 	BookID         int64 `json:"bookId" validate:"required,min=1"`
 	BorrowerID     int64 `json:"borrowerId" validate:"required,min=1"`
 	LoanPeriodDays int   `json:"loanPeriodDays" validate:"omitempty,min=1,max=365"`
+
+	// RequestID lets a client retry safely: a duplicate submission carrying
+	// the same identifier is answered with the first request's result
+	// instead of checking out a second copy. The Idempotency-Key header is
+	// equivalent and takes precedence when both are present.
+	RequestID string `json:"requestId" validate:"omitempty,max=255"`
 }
