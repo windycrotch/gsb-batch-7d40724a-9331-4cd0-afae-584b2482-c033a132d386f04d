@@ -93,7 +93,9 @@ func UntrackUpload(ctx context.Context, db Execer, path, destination string) err
 func TrackedUploads(ctx context.Context, db *sql.DB) ([]Upload, error) {
 	rows, err := db.QueryContext(ctx, `SELECT "path", "destination" FROM `+filesTableSQL+` ORDER BY "destination", "path"`)
 	if err != nil {
-		if strings.Contains(err.Error(), "no such table") {
+		// No uploads table — or a database file too broken to read (e.g. a
+		// leftover from a failed deploy): either way nothing is tracked.
+		if strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "is not a database") {
 			return nil, nil
 		}
 		return nil, err

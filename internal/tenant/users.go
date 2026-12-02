@@ -68,7 +68,7 @@ func OpenTenantDB(ctx context.Context, dataDir, id string) (*sql.DB, *TenantConf
 	if err != nil {
 		return nil, nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filepath.Join(dataDir, cfg.DBName+".db"), RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"}
+	u := url.URL{Scheme: "file", Path: sqliteFileURIPath(filepath.Join(dataDir, cfg.DBName+".db")), RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, nil, err

@@ -30,7 +30,11 @@ func newEmptyCentral(t *testing.T) (*remote.Client, string, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { errLog.Close() })
-	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), tenant.NewPoolManager(cfg), errLog, cfg, nil))
+	pools := tenant.NewPoolManager(cfg)
+	// Close tenant databases before TempDir cleanup, or Windows can't
+	// remove the still-open .db files.
+	t.Cleanup(func() { pools.Retain(map[string]bool{}) })
+	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), pools, errLog, cfg, nil))
 	t.Cleanup(srv.Close)
 	c, err := remote.New(srv.URL, adminSecret)
 	if err != nil {

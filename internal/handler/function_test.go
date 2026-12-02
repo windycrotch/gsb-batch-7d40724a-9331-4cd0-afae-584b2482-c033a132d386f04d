@@ -56,7 +56,7 @@ const shopProject = `{
           "qty": {"type": "integer", "min": 1, "required": true}}},
       "steps": [
         {"type": "transaction", "steps": [
-          {"type": "db.insert", "table": "orders", "data": {"id": "{{request.product_id}}-{{request.qty}}", "product_id": "{{request.product_id}}", "qty": "{{request.qty}}"}},
+          {"type": "db.insert", "table": "orders", "data": {"product_id": "{{request.product_id}}", "qty": "{{request.qty}}"}, "assign": "order"},
           {"type": "db.select", "table": "products", "where": {"id": "{{request.product_id}}"}, "single": true, "assign": "product"},
           {"type": "if", "condition": "{{product.stock}} < {{request.qty}}", "then": [
             {"type": "fail", "status_code": 409, "message": "out of stock", "data": {"available": "{{product.stock}}"}}
@@ -64,7 +64,7 @@ const shopProject = `{
           {"type": "transform.math", "expression": "{{product.stock}} - {{request.qty}}", "assign": "left"},
           {"type": "db.update", "table": "products", "where": {"id": "{{request.product_id}}"}, "data": {"stock": "{{left}}"}}
         ]},
-        {"type": "response", "status_code": 201, "data": {"left": "{{left}}"}}
+        {"type": "response", "status_code": 201, "data": {"order_id": "{{order.id}}", "left": "{{left}}"}}
       ]
     },
     "stats": {

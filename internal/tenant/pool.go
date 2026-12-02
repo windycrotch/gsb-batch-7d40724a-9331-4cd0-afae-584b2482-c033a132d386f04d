@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,6 +67,17 @@ func (d *DB) Begin(ctx context.Context) (*Tx, error) {
 		return nil, err
 	}
 	return &Tx{Tx: tx}, nil
+}
+
+// sqliteFileURIPath converts a filesystem path to the path of a file: URI.
+// Windows paths need forward slashes and a leading slash before the drive
+// letter ("D:\x" → "/D:/x"), or SQLite rejects the URI's "authority".
+func sqliteFileURIPath(path string) string {
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
 }
 
 type poolEntry struct {

@@ -50,6 +50,9 @@ func TestRunCurrent_UsesLatestSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 	cm := NewCronManager(store, tenant.NewPoolManager(cfg))
+	// Close the tenant pools before TempDir cleanup, or Windows can't
+	// remove the still-open .db files.
+	t.Cleanup(func() { cm.poolManager.Retain(map[string]bool{}) })
 	cm.reload(ctx)
 
 	apply("second")

@@ -173,7 +173,7 @@ func purgeRemoteFiles(ctx context.Context, dbPath string, st StorageConfig, res 
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	u := url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
+	u := url.URL{Scheme: "file", Path: sqliteFileURIPath(dbPath), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return err
